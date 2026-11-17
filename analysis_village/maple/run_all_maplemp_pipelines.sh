@@ -45,6 +45,7 @@ echo "--> Launching ICARUS Run 2 OffBeam Data..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -f ${splinedir} \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun2BNBOff_unblind.df \
@@ -60,6 +61,7 @@ echo "--> Launching ICARUS Run 4 OffBeam Data..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun4BNBOff_ReCAF2026.df \
     -o ${output}ICARUS_SpringRun4BNBOff_unblind_sbruce.root &
@@ -145,6 +147,7 @@ echo "--> Launching SBND OffBeam Data..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -s ${selection} \
     -i ${gray_prefix}SBND_SpringBNBOffData.df \
     -o ${output}SBND_SpringBNBOffData_sbruce.root &
@@ -161,9 +164,7 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -i ${gray_prefix}ICARUSRun2_Spring_Overlay_Dirt.df \
     -o ${output}ICARUSRun2_Spring_Overlay_Dirt_sbruce.root &
 
-while [ $(jobs -rp | wc -l) -ge 1 ]; do
-    sleep 10 # Check every 2 seconds
-done
+wait
 
 echo "--> Launching SBND OnBeam DevData..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
@@ -199,10 +200,6 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun4BNB_unblind.df \
     -o ${output}ICARUS_SpringRun4BNB_unblind_sbruce.root &
-
-while [ $(jobs -rp | wc -l) -ge 1 ]; do
-    sleep 10 # Check every 2 seconds
-done
 
 echo "--> Launching SBND OnBeam Full..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
@@ -259,6 +256,8 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -s ${selection} \
     -i ${gray_prefix}ICARUSRun4_GIBUU.df \
     -o ${output}ICARUSRun4_GIBUU_sbruce.root &
+
+wait
 
 ### This makes some copies of the sbruce files which have fake data weights attached
 $gumple_prefix/run_all.sh $output $output/FD/

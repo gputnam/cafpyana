@@ -10,7 +10,7 @@ spack load --first root@6.28.12 ^python@3.11   # pin python: --first alone can p
 source venv/bin/activate
 
 mkdir -p "$2"
-for f in "$1"/*.root; do
+for f in "$1"/*_sbruce.root; do
     out="$2/$(basename "$f" .root)_fakedata.root"
     python reweight.py configs/all_calculators.yaml --input "$f" --output "$out" \
         --stl-vectors --skip-incomplete || cp "$f" "$out"

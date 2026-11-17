@@ -97,7 +97,9 @@ def main():
     parser.add_argument(
         "-b", "--beamquality", action="store_true", help="include beam quality cuts"
     )
-
+    parser.add_argument(
+        "--offbeampot", action="store_true", help="compute POT from off-beam gate counts"
+    )
     parser.add_argument(
         "-j", "--cores", type=int, default=1, help="Number of cores for loadl"
     )
@@ -146,6 +148,7 @@ def main():
         njob=args.cores,
         data_quality=args.dataquality,
         beam_quality=args.beamquality,
+        offbeampot=args.offbeampot,
         xsec_univ=False,
         flux_univ=False,
         sep_flux_univ=args.weights,  # Enable multisim loops only for MC configurations
