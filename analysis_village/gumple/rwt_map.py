@@ -196,20 +196,13 @@ class FileHistogramFunction:
         return np.nan_to_num(result, nan=1.0)
 
 
-def apply_map(df, map_file, col_name, as_arrays=False):
-    """Column of per-event weight lists: [1 (nominal), w_map1, w_map2, ...].
-
-    as_arrays=True returns a 1D object array (positional, len(df)) whose elements
-    are row views of one contiguous numpy block, instead of a DataFrame of lists.
-    """
+def apply_map(df, map_file, col_name):
+    """Column of per-event weight lists: [1 (nominal), w_map1, w_map2, ...]."""
     map_files = [map_file] if isinstance(map_file, (str, bytes)) else map_file
     weights = [np.ones(len(df))]
     for mf in map_files:
         weights.append(FileHistogramFunction(mf)(df.nu_E_calo.values, df.del_p.values))
-    block = np.column_stack(weights)
-    if as_arrays:
-        return pd.Series(list(block), dtype=object).to_numpy()
-    return pd.DataFrame({col_name: block.tolist()}, index=df.index)
+    return pd.DataFrame({col_name: np.column_stack(weights).tolist()}, index=df.index)
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +407,13 @@ def _resolve_files(df_dir, patterns):
     return files
 
 
+# Run options from the command line (--cache-dir, -j, --var-jobs); set in each
+# per-detector worker process by _set_options.
+OPTIONS = {"cache_dir": None, "jobs": 1, "var_jobs": 1}
+
+def _set_options(cache_dir, jobs, var_jobs):
+    OPTIONS.update(cache_dir=cache_dir, jobs=jobs or 1, var_jobs=var_jobs or 1)
+
 def load_sample(files, detector, light=True, **kwargs):
     slim_drops = [
     # Misc / matching
@@ -471,24 +471,13 @@ def load_sample(files, detector, light=True, **kwargs):
     "gump_sel", "maple_sel", "common", "glob_scale",
 ]
     """Load a sample with the standard preselection. Returns (df, match, pot).
-
-    Cached per split in $LOADDF_CACHE_DIR when set (see --cache-dir): the BIND and
-    TRKSPLT variations reload the CV files, and with the cache those reloads read
-    the small cached splits instead of the inputs. Files are loaded in parallel
-    with $RWT_MAP_JOBS workers (see -j).
-    """
+    Cached in OPTIONS["cache_dir"] if set; OPTIONS["jobs"] files are loaded in parallel."""
     common = dict(preselection=gmpl.slcfv_cut, include_syst=False, detector=detector,
-                  cache_dir=loaddf.cache_dir_from_env())
+                  cache_dir=OPTIONS["cache_dir"])
     if light:
-        njob = int(os.environ.get("RWT_MAP_JOBS", "1") or 1)
+        njob = OPTIONS["jobs"]
         njob = min(njob, len(files)) if njob > 1 else None
-        try:
-            return loaddf.loadl(files, njob=njob, lightmem=True, drops=slim_drops, **common, **kwargs)
-        except AssertionError as err:  # "daemonic processes are not allowed to have children"
-            if njob is None:
-                raise
-            print(f"  [!] parallel load unavailable ({err}); loading {len(files)} files serially")
-            return loaddf.loadl(files, lightmem=True, drops=slim_drops, **common, **kwargs)
+        return loaddf.loadl(files, njob=njob, lightmem=True, drops=slim_drops, **common, **kwargs)
     if len(files) != 1:
         raise ValueError(f"Non-light loads take exactly one file, got {files}")
     return loaddf.load(files[0], **common, **kwargs)
@@ -687,7 +676,7 @@ def remake_detvar_maps(detector, df_dir, selection=gmpl.all_gump_cuts, binning="
     del main_cv
     loaddf.scale_pot(cv_df, cv_pot, goal_pot)
 
-    var_jobs = int(os.environ.get("RWT_MAP_VAR_JOBS", "1") or 1)
+    var_jobs = OPTIONS["var_jobs"]
     if var_jobs > 1:
         # Same variations as unmatched_variations() below, each run in a worker.
         def _bind():
@@ -814,18 +803,11 @@ if __name__ == "__main__":
                         help="CV-derived/BIND/TRKSPLT variations processed in parallel per detector "
                              "(default 1 = serial). Each worker can hold one variation's dataframe.")
     parser.add_argument("--cache-dir", type=str, default=None,
-                        help="loaddf cache directory (default: $LOADDF_CACHE_DIR; unset -> no cache)")
+                        help="loaddf cache directory (default: no cache)")
     args = parser.parse_args()
-    # Passed to the per-detector worker processes through the environment.
-    if args.cache_dir:
-        os.environ["LOADDF_CACHE_DIR"] = os.path.abspath(args.cache_dir)
-    if args.jobs:
-        os.environ["RWT_MAP_JOBS"] = str(args.jobs)
-    if args.var_jobs:
-        os.environ["RWT_MAP_VAR_JOBS"] = str(args.var_jobs)
-    print(f"loaddf cache: {os.environ.get('LOADDF_CACHE_DIR') or 'off'}, "
-          f"parallel file loads per detector: {os.environ.get('RWT_MAP_JOBS', '1')}, "
-          f"parallel variations per detector: {os.environ.get('RWT_MAP_VAR_JOBS', '1')}")
+    options = (os.path.abspath(args.cache_dir) if args.cache_dir else None, args.jobs, args.var_jobs)
+    print(f"loaddf cache: {options[0] or 'off'}, parallel file loads per detector: {args.jobs or 1}, "
+          f"parallel variations per detector: {args.var_jobs or 1}")
 
     if not args.maps and not args.sbruce_trees:
         parser.error("--no-maps without --sbruce-trees would produce no output")
@@ -835,7 +817,8 @@ if __name__ == "__main__":
     tree_writer = (SbruceTreeWriter(args.treeoutdir, args.tree_vars, args.weight_col)
                    if args.sbruce_trees else None)
 
-    with ProcessPoolExecutor(max_workers=len(args.detectors)) as pool:
+    with ProcessPoolExecutor(max_workers=len(args.detectors), initializer=_set_options,
+                             initargs=options) as pool:
         futures = [pool.submit(remake_detvar_maps, det, args.dfdir, selection=args.selection,
                                outdir=args.outdir, treeoutdir=args.treeoutdir,
                                binning=args.binning, plotdir=args.plotdir if args.plot else None,

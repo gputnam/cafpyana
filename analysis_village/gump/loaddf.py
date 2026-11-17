@@ -735,9 +735,6 @@ def _detvar_map_signature(spline_dir, detector):
                 files.append(os.path.join(spline_dir, fi))
     return _file_sig(sorted(files))
 
-def cache_dir_from_env():
-    """Cache directory from $LOADDF_CACHE_DIR (None -> caching off)."""
-    return os.environ.get("LOADDF_CACHE_DIR") or None
 
 def _cache_key(fname, idf, **kwargs):
     """Build a deterministic hash from the input file path, split index, and all keyword args."""
@@ -763,8 +760,7 @@ def _cache_key(fname, idf, **kwargs):
 # Sentinel for caching alongside the input: the directory the input .df lives in
 # (i.e. inside the sbn-rewgted-NN production directory itself). load_one's
 # default is cache_dir=None (caching off); pass this sentinel or an explicit path
-# to turn it on. rwt_map.py and run_gumple_pipeline.py take the directory from
-# --cache-dir or $LOADDF_CACHE_DIR.
+# to turn it on. rwt_map.py and run_gumple_pipeline.py take it from --cache-dir.
 CACHE_WITH_INPUT = "__with_input__"
 
 def _write_cache(cache_file, df, match, pot):
@@ -780,18 +776,7 @@ def _write_cache(cache_file, df, match, pot):
     os.makedirs(os.path.dirname(cache_file), exist_ok=True)
     tmp = "%s.tmp.%d" % (cache_file, os.getpid())
     try:
-        # wgt_arrays weight columns are stored as one 2D block each: unpickling
-        # one small array per row and column is slow, a block is not
-        blocks = {}
-        for c in df.columns:
-            if df[c].dtype == object and len(df) and isinstance(df[c].iloc[0], np.ndarray):
-                try:
-                    blocks[c] = np.stack(df[c].to_numpy())
-                except ValueError:  # ragged or mixed: keep as a pickled column
-                    pass
-        payload = {"df": df.drop(columns=list(blocks)), "columns": list(df.columns),
-                   "blocks": blocks, "match": match, "pot": float(pot)}
-        pd.to_pickle(payload, tmp)
+        pd.to_pickle({"df": df, "match": match, "pot": float(pot)}, tmp)
         os.replace(tmp, cache_file)
     except Exception as err:
         print("WARNING: could not write loaddf cache %s (%s); continuing without it" % (cache_file, err))
@@ -801,11 +786,7 @@ def _write_cache(cache_file, df, match, pot):
 
 def _read_cache(cache_file):
     c = pd.read_pickle(cache_file)
-    df = c["df"]
-    if c["blocks"]:
-        cells = {k: pd.Series(list(b), index=df.index, dtype=object) for k, b in c["blocks"].items()}
-        df = pd.concat([df, pd.DataFrame(cells, index=df.index)], axis=1)[c["columns"]]
-    return df, c["match"], c["pot"]
+    return c["df"], c["match"], c["pot"]
 
 # Track-splitting planes for the split_tracks argument: region -> (dim, coord).
 # Same planes as TrackSplittingCorrection.py / the signal-box track-split
@@ -1014,74 +995,14 @@ def truth_dup_events(fname, mcname=MC):
     _TRUTH_DUP_MEMO[memo_key] = bad
     return bad
 
-# Weight-table rows that no selected slice points at are dropped before the
-# per-systematic columns are built (the merge onto df is a left join, so they
-# were built and then thrown away). Module flag so validate_wgt_arrays.py can
-# switch it off to reproduce the old behaviour.
-_RESTRICT_WGT = True
-
-def _wgt_keys(df):
-    """(__ntuple, entry, tmatch_idx) of each df slice, as used by the weight merge.
-    Unmatched slices (NaN tmatch_idx) get -1, which matches no weight row."""
-    tm = pd.to_numeric(df["tmatch_idx"], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
-    return pd.MultiIndex.from_arrays([df.index.get_level_values("__ntuple"),
-                                      df.index.get_level_values("entry"), tm])
-
-def _fill_cells(col, mask, n):
-    """Object column of weight arrays with the rows in `mask` set to all-1 vectors of
-    length n (the array-mode twin of the list fill in load_one)."""
-    vals = col.to_numpy(dtype=object, copy=True)
-    rows = np.flatnonzero(mask)
-    if len(rows):
-        ok = np.flatnonzero(~mask)
-        dt = vals[ok[0]].dtype if len(ok) and isinstance(vals[ok[0]], np.ndarray) else np.float64
-        vals[rows] = _const_cells(np.ones(n), len(rows), True, dtype=dt)
-    return vals
-
 def _restrict_wgt(wgt, df):
-    """Rows of wgt that some slice of df merges onto."""
-    if not _RESTRICT_WGT:
-        return wgt
-    return wgt[wgt.index.isin(_wgt_keys(df))]
-
-def _cells(block, as_arrays):
-    """Per-row weight vectors from a 2D (n_rows, n_knots) array.
-
-    as_arrays=False: a list of Python lists (the original format).
-    as_arrays=True : a 1D object array whose elements are row views of one
-                     contiguous numpy block -- one small object per row instead
-                     of one Python float per weight.
-    """
-    if not as_arrays:
-        return block.tolist()
-    block = np.ascontiguousarray(block)
-    return pd.Series(list(block), dtype=object).to_numpy()
-
-def _const_cells(values, n, as_arrays, dtype=np.float64):
-    """n identical per-row weight vectors (POT spline knots, all-1 defaults)."""
-    if not as_arrays:
-        return [list(values) for _ in range(n)]
-    v = np.asarray(values, dtype=dtype)
-    v.flags.writeable = False  # shared by every row
-    out = np.empty(n, dtype=object)
-    out.fill(v)
-    return out
-
-class _StepTimer:
-    """Per-step wall time + peak RSS for one split, printed when LOADDF_TIMING=1."""
-    def __init__(self, fname, idf):
-        self.on = os.environ.get("LOADDF_TIMING", "0") not in ("", "0")
-        self.tag = "[%s idf=%i]" % (os.path.basename(fname), idf)
-        self.t0 = self.t = time.perf_counter()
-    def __call__(self, step):
-        if not self.on:
-            return
-        import resource
-        now = time.perf_counter()
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2  # KB -> GB (Linux)
-        print("%s TIMING %-28s %8.1f s   (total %8.1f s, peak RSS %.2f GB)"
-              % (self.tag, step, now - self.t, now - self.t0, rss), flush=True)
-        self.t = now
+    """Rows of wgt that some slice of df merges onto, via (__ntuple, entry, tmatch_idx).
+    The weight merge is a left join of df onto wgt, so the other rows would be built
+    and then thrown away. Unmatched slices (NaN tmatch_idx) match no row."""
+    tm = pd.to_numeric(df["tmatch_idx"], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
+    keys = pd.MultiIndex.from_arrays([df.index.get_level_values("__ntuple"),
+                                      df.index.get_level_values("entry"), tm])
+    return wgt[wgt.index.isin(keys)]
 
 def load_one(fname, idf,
     detector=None, # One of SBND, ICARUS, ICARUS Run4
@@ -1096,8 +1017,7 @@ def load_one(fname, idf,
     shift_binding_E=False, split_tracks=None, # variations applied to the output df (see _apply_variations)
     shift_fraction=None, split_fraction=None, # fraction of events each variation is applied to (None -> BE_FRACTION / SPLIT_FRAC)
     cache_dir=None, # directory to cache output; default is alongside the input .df, None disables caching
-    flashname=FLASH, hdrname=HDR, evtname=EVT, wgtname=WGT, mcname=MC, crtname=CRT, evtrecname=EVTREC, drops=None, lightmem=False, # override default table names
-    wgt_arrays=False): # store per-row weight vectors as numpy row views instead of Python lists
+    flashname=FLASH, hdrname=HDR, evtname=EVT, wgtname=WGT, mcname=MC, crtname=CRT, evtrecname=EVTREC, drops=None, lightmem=False): # override default table names
     assert(detector == "SBND" or detector == "ICARUS Run2" or detector == "ICARUS Run4")
 
     if cache_dir == CACHE_WITH_INPUT:
@@ -1132,7 +1052,7 @@ def load_one(fname, idf,
             flux_univ=flux_univ, sep_flux_univ=sep_flux_univ, g4_univ=g4_univ,
             load_truth=load_truth, load_crt=load_crt, load_evtrec=load_evtrec,
             match_Enu=match_Enu, offbeampot=offbeampot, preselection=preselection,
-            drops=drops, lightmem=lightmem, wgt_arrays=wgt_arrays,
+            drops=drops, lightmem=lightmem,
             flashname=flashname, hdrname=hdrname, evtname=evtname,
             wgtname=wgtname, mcname=mcname, crtname=crtname, evtrecname=evtrecname)
         cache_file = os.path.join(cache_dir, cache_hash + ".pkl")
@@ -1148,7 +1068,6 @@ def load_one(fname, idf,
                     pot *= _mc_pot_scale(detector, pd.read_hdf(fname, hdrname % idf).ismc.iloc[0] == 1)
                 return _apply_variations(df, shift_binding_E, split_tracks, shift_fraction, split_fraction), match, pot
 
-    _tm = _StepTimer(fname, idf)
     df =  pd.read_hdf(fname, evtname % idf)
     hdr = pd.read_hdf(fname, hdrname % idf)
     ismc = hdr.ismc.iloc[0] == 1
@@ -1203,7 +1122,6 @@ def load_one(fname, idf,
     # Apply preselection
     if preselection is not None:
         df = df[preselection(df)]
-    _tm("read evt/hdr + cuts")
 
     match = hdr[["run", "evt"]]
     # The columns that identify an event across samples. Everything merged onto `match`
@@ -1392,12 +1310,9 @@ def load_one(fname, idf,
 
     df["crthit"] = df.crthit.fillna(False).astype(bool) 
 
-    _tm("truth/evtrec/crt")
-
     # LOAD WEIGHTS (read once; reused by the aFF reweight and the systematics below)
     if include_syst:
         wgt = pd.read_hdf(fname, wgtname % idf) 
-        _tm("read wgt")
 
     # LOAD AXIAL FORM FACTOR REWEIGHT
     if reweight_aFF:
@@ -1490,7 +1405,7 @@ def load_one(fname, idf,
                 col_str = f"multisigma_{period}_POT{dial}"
                 multisigma_cols.append(col_str)
                 knots = pot_spline_knots(period, dial, detector)
-                skim[col_str] = _const_cells(knots, len(wgt), wgt_arrays)
+                skim[col_str] = [list(knots) for _ in range(len(wgt))]
 
     if sep_flux_univ:
         for j, s in enumerate(flux_syst):
@@ -1500,7 +1415,7 @@ def load_one(fname, idf,
             univ_cols = [f"univ_{i}" for i in range(n_univs)]
             stacked_variants = w[univ_cols].to_numpy(dtype=np.float32).T
             np.nan_to_num(stacked_variants, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
-            skim[col_str] = _cells(stacked_variants.T, wgt_arrays)
+            skim[col_str] = stacked_variants.T.tolist()
             multisim_cols.append(col_str)
             multisim_len[col_str] = n_univs
 
@@ -1531,7 +1446,7 @@ def load_one(fname, idf,
                 if len(float64_cols) > 0:
                             w.loc[:, float64_cols] = w.loc[:, float64_cols].astype("float32")
             stacked_variants = np.vstack([np.nan_to_num(w["univ_%i" % i].to_numpy(), nan=1.0, posinf=1.0, neginf=1.0) for i in range(n_univs)])
-            skim[col_str] = _cells(stacked_variants.T, wgt_arrays)
+            skim[col_str] = stacked_variants.T.tolist()
 
     if xsec_univ:
         rng = np.random.default_rng(seed=24601) # repeatable random numbers
@@ -1578,7 +1493,7 @@ def load_one(fname, idf,
                     col_str = 'multisigma_'+s
                 else:
                     col_str = s
-                skim[col_str] = _cells(stacked_variants.T, wgt_arrays)
+                skim[col_str] = stacked_variants.T.tolist()
                 multisigma_cols.append(col_str)
             elif "morph" in wgt[s]:
                 w = wgt[s].fillna(1).replace([np.inf, -np.inf], 1)
@@ -1594,7 +1509,7 @@ def load_one(fname, idf,
                     col_str = 'multisigma_'+s
                 else:
                     col_str = s
-                skim[col_str] = _cells(stacked_variants.T, wgt_arrays)
+                skim[col_str] = stacked_variants.T.tolist()
                 multisigma_cols.append(col_str)
             elif "multisim" in s:
                 w = wgt[s]
@@ -1602,7 +1517,7 @@ def load_one(fname, idf,
                 univ_cols = [f"univ_{i}" for i in range(n_univs)]
                 stacked_variants = w[univ_cols].to_numpy(dtype=np.float32).T
                 np.nan_to_num(stacked_variants, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
-                skim[s] = _cells(stacked_variants.T, wgt_arrays)
+                skim[s] = stacked_variants.T.tolist()
                 col_str = s if 'multisim' in s else 'multisim_' + s
                 multisim_cols.append(s)
                 multisim_len[s] = n_univs
@@ -1619,7 +1534,6 @@ def load_one(fname, idf,
                 assert(False)
 
     skim = pd.DataFrame(skim, index=wgt.index)
-    _tm("build weight columns")
 
     mrg = df.merge(skim,
             left_on=["__ntuple", "entry", "tmatch_idx"],
@@ -1647,11 +1561,11 @@ def load_one(fname, idf,
 
             # allow for f
             if detector.replace(' ', '') in fs[0]:
-                s_df = rw.apply_map(mrg, fs, s, as_arrays=wgt_arrays)
+                s_df = rw.apply_map(mrg, fs, s)
                 mrg[col_str] = s_df
             elif not col_str in mrg.columns:
             # Don't overwrite existing columns with defaults (eg BIND)
-                mrg[col_str] = _const_cells([1.0]*(len(fs)+1), len(mrg), wgt_arrays)
+                mrg[col_str] = [[1.0]*(len(fs)+1) for _ in range(len(mrg))]
             multisigma_cols.append(col_str)
 
     univ_cols = [col for col in skim.columns if "univ" in col]
@@ -1666,9 +1580,6 @@ def load_one(fname, idf,
                 col_len = 7  # Fallback to standard 7-knot default if the whole block is NaN
             
             # 2. Vectorized assignment: Create the block of lists all at once
-            if wgt_arrays:
-                mrg[col] = _fill_cells(mrg[col], nan_mask.to_numpy(), col_len)
-                continue
             default_val = [1.0] * col_len
             mrg.loc[nan_mask, col] = pd.Series([default_val] * n_missing, index=mrg.index[nan_mask])
 
@@ -1681,16 +1592,11 @@ def load_one(fname, idf,
             col_len = multisim_len[col]
 
             # 2. Vectorized assignment: Create the block of lists all at once
-            if wgt_arrays:
-                mrg[col] = _fill_cells(mrg[col], nan_mask.to_numpy(), col_len)
-                continue
             default_val = [1.0] * col_len
             mrg.loc[nan_mask, col] = pd.Series([default_val] * n_missing, index=mrg.index[nan_mask])
 
     if len(univ_cols) > 0:
         mrg.loc[np.isnan(mrg[univ_cols[0]]), univ_cols] = 1.0 
-
-    _tm("merge + detvar + fill")
 
     if drops is not None:
         mrg.drop(columns=drops, inplace=True, errors='ignore')
