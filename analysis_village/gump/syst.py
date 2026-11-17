@@ -183,17 +183,25 @@ def shift_binding_energy(df, dBE, fraction=0.5, scale="glob_scale"):
     return s
 
 def v_variation(df, setvars):
-    df = df[[c for c in df.columns if "univ" not in c]].copy()
-    
+    univ = [c for c in df.columns if "univ" in c]
+    # Without universe columns, take a shallow copy: the variant shares every
+    # unchanged column with df, and only the replaced columns get new arrays
+    # (column assignment never writes into the shared ones). Same values as a
+    # full copy, without copying the whole frame per variation.
+    df_in = df
+    df = df.drop(columns=univ) if univ else df.copy(deep=False)
+
     for (new, old) in setvars:
         # Raise an error immediately if the 'new' column doesn't exist
         if new not in df.columns:
             raise KeyError(f"Column '{new}' does not exist in the DataFrame.")
-            
+
         # Only overwrite rows where 'old' is NOT NaN
-        is_not_nan = df[old].notna()
-        df.loc[is_not_nan, new] = df.loc[is_not_nan, old]
-            
+        is_not_nan = df_in[old].notna()
+        col = df[new].copy()
+        col.loc[is_not_nan] = df_in.loc[is_not_nan, old]
+        df[new] = col
+
     return df
 
 def v_chi2alphap(df):

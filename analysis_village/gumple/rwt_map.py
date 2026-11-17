@@ -22,6 +22,7 @@ dE/dx, trigger) need no matching and are compared to the full, unmatched CV.
 import argparse
 import glob
 import importlib
+import multiprocessing
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
@@ -195,13 +196,20 @@ class FileHistogramFunction:
         return np.nan_to_num(result, nan=1.0)
 
 
-def apply_map(df, map_file, col_name):
-    """Column of per-event weight lists: [1 (nominal), w_map1, w_map2, ...]."""
+def apply_map(df, map_file, col_name, as_arrays=False):
+    """Column of per-event weight lists: [1 (nominal), w_map1, w_map2, ...].
+
+    as_arrays=True returns a 1D object array (positional, len(df)) whose elements
+    are row views of one contiguous numpy block, instead of a DataFrame of lists.
+    """
     map_files = [map_file] if isinstance(map_file, (str, bytes)) else map_file
     weights = [np.ones(len(df))]
     for mf in map_files:
         weights.append(FileHistogramFunction(mf)(df.nu_E_calo.values, df.del_p.values))
-    return pd.DataFrame({col_name: np.column_stack(weights).tolist()}, index=df.index)
+    block = np.column_stack(weights)
+    if as_arrays:
+        return pd.Series(list(block), dtype=object).to_numpy()
+    return pd.DataFrame({col_name: block.tolist()}, index=df.index)
 
 
 # ---------------------------------------------------------------------------
@@ -462,10 +470,25 @@ def load_sample(files, detector, light=True, **kwargs):
     # Selection flags / weights
     "gump_sel", "maple_sel", "common", "glob_scale",
 ]
-    """Load a sample with the standard preselection. Returns (df, match, pot)."""
-    common = dict(preselection=gmpl.slcfv_cut, include_syst=False, detector=detector)
+    """Load a sample with the standard preselection. Returns (df, match, pot).
+
+    Cached per split in $LOADDF_CACHE_DIR when set (see --cache-dir): the BIND and
+    TRKSPLT variations reload the CV files, and with the cache those reloads read
+    the small cached splits instead of the inputs. Files are loaded in parallel
+    with $RWT_MAP_JOBS workers (see -j).
+    """
+    common = dict(preselection=gmpl.slcfv_cut, include_syst=False, detector=detector,
+                  cache_dir=loaddf.cache_dir_from_env())
     if light:
-        return loaddf.loadl(files, lightmem=True, drops=slim_drops, **common, **kwargs)
+        njob = int(os.environ.get("RWT_MAP_JOBS", "1") or 1)
+        njob = min(njob, len(files)) if njob > 1 else None
+        try:
+            return loaddf.loadl(files, njob=njob, lightmem=True, drops=slim_drops, **common, **kwargs)
+        except AssertionError as err:  # "daemonic processes are not allowed to have children"
+            if njob is None:
+                raise
+            print(f"  [!] parallel load unavailable ({err}); loading {len(files)} files serially")
+            return loaddf.loadl(files, lightmem=True, drops=slim_drops, **common, **kwargs)
     if len(files) != 1:
         raise ValueError(f"Non-light loads take exactly one file, got {files}")
     return loaddf.load(files[0], **common, **kwargs)
@@ -520,15 +543,40 @@ class _Outputs:
         consumed one at a time so a generator can build each variation lazily.
         """
         bins = self.bins if bins is None else bins
+        cv_hist, cv_neff = self._compare_cv(cv_df, cv_tree_name, bins)
+        for name, var_df, scale in variations:
+            self._compare_one(name, var_df, scale, cv_hist, cv_neff, bins)
+            del var_df
 
+    def compare_parallel(self, cv_df, tasks, cv_tree_name, njobs, bins=None):
+        """Like compare, but each variation is built and processed in one of `njobs`
+        worker processes. tasks: list of (name, make), make() -> (POT-scaled df,
+        map scale). Workers are forked from this process, so they share cv_df and
+        the CV histograms without copying or pickling them; each writes its own
+        map and tree files and returns only its name."""
+        global _FORK_STATE
+        bins = self.bins if bins is None else bins
+        cv_hist, cv_neff = self._compare_cv(cv_df, cv_tree_name, bins)
+        _FORK_STATE = (self, tasks, cv_hist, cv_neff, bins)
+        try:
+            with ProcessPoolExecutor(max_workers=min(njobs, len(tasks)),
+                                     mp_context=multiprocessing.get_context("fork")) as pool:
+                futures = {pool.submit(_run_variation_task, i): name for i, (name, _) in enumerate(tasks)}
+                for f in as_completed(futures):
+                    f.result()  # re-raises a worker's exception here
+                    print(f"[{self.tag}] variation done: {futures[f]}", flush=True)
+        finally:
+            _FORK_STATE = None
+
+    def _compare_cv(self, cv_df, cv_tree_name, bins):
         cv_sel = cv_df.loc[self.selection(cv_df)]
         cv_hist = hist2d(cv_sel, bins) if self.write_maps else None
         cv_neff = neff_hist(cv_sel, bins) if self.write_maps else None
         if self.tree_writer is not None:
             self.tree_writer(cv_sel, self._name(cv_tree_name))
-        del cv_sel
+        return cv_hist, cv_neff
 
-        for name, var_df, scale in variations:
+    def _compare_one(self, name, var_df, scale, cv_hist, cv_neff, bins):
             var_sel = var_df.loc[self.selection(var_df)]
             if self.write_maps:
                 path = os.path.join(self.outdir, f"{self._name(name)}.txt")
@@ -546,7 +594,17 @@ class _Outputs:
                     plot_map(path, self.plotdir)
             if self.tree_writer is not None:
                 self.tree_writer(var_sel, self._name(name))
-            del var_df, var_sel
+
+
+# Set by _Outputs.compare_parallel just before forking its workers.
+_FORK_STATE = None
+
+def _run_variation_task(i):
+    out, tasks, cv_hist, cv_neff, bins = _FORK_STATE
+    name, make = tasks[i]
+    var_df, scale = make()
+    out._compare_one(name, var_df, scale, cv_hist, cv_neff, bins)
+    return name
 
 
 def _run_match_set(match_set, main_cv, detector, df_dir, goal_pot, out, max_workers=None):
@@ -628,6 +686,27 @@ def remake_detvar_maps(detector, df_dir, selection=gmpl.all_gump_cuts, binning="
     cv_df, _, cv_pot = main_cv
     del main_cv
     loaddf.scale_pot(cv_df, cv_pot, goal_pot)
+
+    var_jobs = int(os.environ.get("RWT_MAP_VAR_JOBS", "1") or 1)
+    if var_jobs > 1:
+        # Same variations as unmatched_variations() below, each run in a worker.
+        def _bind():
+            df, _, pot = load_sample(cv_files, detector, shift_binding_E=True)
+            loaddf.scale_pot(df, pot, goal_pot)
+            return df, 1.0
+
+        def _trksplt(region):
+            df, _, pot = load_sample(cv_files, detector, split_tracks=region)
+            loaddf.scale_pot(df, pot, goal_pot)
+            return df, 1.0
+
+        skip = set(cfg.get("skip_variations", []))
+        tasks = [("BIND", _bind)]
+        tasks += [(f"{r}_TRKSPLT", (lambda r=r: _trksplt(r))) for r in cfg["trksplt_regions"]]
+        tasks += [(name, (lambda f=f, name=name: (f(cv_df), cfg["ratio_scales"].get(name, 1.0))))
+                  for name, f in CV_DERIVED_VARIATIONS if name not in skip]
+        out.compare_parallel(cv_df, tasks, UNMATCHED_CV_TREE_NAME, var_jobs)
+        return
 
     def unmatched_variations():
         def _load_bind():
@@ -729,8 +808,24 @@ if __name__ == "__main__":
     parser.add_argument("-w", "--weight-col", type=str, default=DEFAULT_WEIGHT_COL,
                         help="Event weight column saved in the sbruce trees")
     parser.add_argument("-j", "--jobs", type=int, default=None,
-                        help="Number of parallel worker threads (default: one per CPU)")
+                        help="Files loaded in parallel per detector (default 1). Three detectors "
+                             "run at once, so total processes ~ 3 x jobs.")
+    parser.add_argument("--var-jobs", type=int, default=None,
+                        help="CV-derived/BIND/TRKSPLT variations processed in parallel per detector "
+                             "(default 1 = serial). Each worker can hold one variation's dataframe.")
+    parser.add_argument("--cache-dir", type=str, default=None,
+                        help="loaddf cache directory (default: $LOADDF_CACHE_DIR; unset -> no cache)")
     args = parser.parse_args()
+    # Passed to the per-detector worker processes through the environment.
+    if args.cache_dir:
+        os.environ["LOADDF_CACHE_DIR"] = os.path.abspath(args.cache_dir)
+    if args.jobs:
+        os.environ["RWT_MAP_JOBS"] = str(args.jobs)
+    if args.var_jobs:
+        os.environ["RWT_MAP_VAR_JOBS"] = str(args.var_jobs)
+    print(f"loaddf cache: {os.environ.get('LOADDF_CACHE_DIR') or 'off'}, "
+          f"parallel file loads per detector: {os.environ.get('RWT_MAP_JOBS', '1')}, "
+          f"parallel variations per detector: {os.environ.get('RWT_MAP_VAR_JOBS', '1')}")
 
     if not args.maps and not args.sbruce_trees:
         parser.error("--no-maps without --sbruce-trees would produce no output")

@@ -18,6 +18,18 @@ def export_dataframe_to_uproot(df, output_filename, tree_name="SelectedEvents"):
             continue
 
         sample_element = df[col].iloc[0]
+        # Per-row numpy weight vectors (loaddf wgt_arrays=True): stack into one 2D
+        # array, written by uproot as a fixed-size branch name[N]. Falls through to
+        # the awkward path if the rows don't all have the same length.
+        if isinstance(sample_element, np.ndarray):
+            try:
+                block = np.stack(df[col].to_numpy())
+            except ValueError:
+                block = None
+            if block is not None and block.ndim == 2:
+                print(f"  -> Column '{col}': per-row arrays, fixed size {block.shape[1]}.")
+                uproot_payload[col] = block
+                continue
         # Check for nested structures (lists, arrays, vectors)
         if isinstance(sample_element, (list, tuple, np.ndarray)):
             print(f"  -> Column '{col}': Detected nested list structure.")
@@ -43,8 +55,13 @@ def export_dataframe_to_uproot(df, output_filename, tree_name="SelectedEvents"):
 
     # Write out the sanitized payload
     print(f"Writing staged columns to {output_filename} [{tree_name}]...")
+    # mktree + extend always writes a TTree. Plain `f[tree_name] = dict` does on
+    # older uproot, but uproot >= 5.7 writes an RNTuple there, which MakesBruce
+    # cannot read.
+    branch_types = {k: (np.dtype((v.dtype, v.shape[1:])) if isinstance(v, np.ndarray) else v.type.content)
+                    for k, v in uproot_payload.items()}
     with uproot.recreate(output_filename) as f:
-        f[tree_name] = uproot_payload
+        f.mktree(tree_name, branch_types).extend(uproot_payload)
 
     print("Stage 1 write complete.")
 

@@ -5,6 +5,12 @@ gray_prefix='/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-27/'
 gumple_prefix='../gumple/'
 output='/exp/sbnd/data/users/nrowe/sbn-rewgted-27/MAPLEMP/'
 MAX_JOBS=8
+# Per-split loaddf cache shared by rwt_map.py and run_gumple_pipeline.py. The
+# rwt_map CV loads are the same in the maplemp, maplenp and gump pipelines, so
+# whichever runs first fills the cache for the others. Delete the directory to
+# force a full rebuild (it is also rebuilt automatically when the inputs, the
+# cuts, loaddf.py or the detvar maps change).
+export LOADDF_CACHE_DIR=${LOADDF_CACHE_DIR:-/exp/sbnd/data/users/nrowe/loaddf_cache/}
 
 # Navigate to the working directory context
 echo "========================================================"

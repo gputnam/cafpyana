@@ -4,6 +4,8 @@ GUMP Processing Pipeline: Dataframe Processing -> Uproot Staging -> MakesBruce M
 """
 import argparse
 import os
+import resource
+import time
 import subprocess
 import sys
 
@@ -68,6 +70,50 @@ def get_cols_to_drop():
             "flash_maxpe"
         ]
 
+def load_kwargs(args, is_mc, detector_context):
+    """loaddf.load/loadl keyword arguments for this pipeline (shared with
+    validate_wgt_arrays.py so the validation runs exactly these settings)."""
+    return dict(
+        data_quality=args.dataquality,
+        beam_quality=args.beamquality,
+        offbeampot=args.offbeampot,
+        xsec_univ=False,
+        flux_univ=False,
+        sep_flux_univ=args.weights,  # Enable multisim loops only for MC configurations
+        sep_g4_univ=args.weights,  # Enable multisim loops only for MC configurations
+        xsec_spline=args.weights,
+        pot_spline=args.weights,
+        match_Enu=is_mc,
+        load_truth=is_mc,
+        load_evtrec=is_mc,
+        detvar_spline=args.weights,
+        spline_dir=args.dvsplines,
+        include_syst=args.weights,
+        reweight_aFF=args.weights,
+        preselection=args.selection,
+        detector=detector_context,
+        lightmem=True,
+        wgt_arrays=not args.list_weights,
+        cache_dir=getattr(args, "cache_dir", None),
+    )
+
+def detector_from_path(path):
+    if "ICARUS" in path:
+        return "ICARUS Run4" if "Run4" in path else "ICARUS Run2"
+    return "SBND"
+
+class _Stamp:
+    """Wall time and peak RSS per pipeline step."""
+    def __init__(self):
+        self.t0 = self.t = time.perf_counter()
+    def __call__(self, step):
+        now = time.perf_counter()
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+        crss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024**2
+        print(f"TIMING {step:<22s} {now - self.t:8.1f} s  (total {now - self.t0:8.1f} s, "
+              f"peak RSS {rss:.2f} GB, children {crss:.2f} GB)", flush=True)
+        self.t = now
+
 def main():
     parser = argparse.ArgumentParser(
         description="GUMP Command Line TTree Processing Pipeline"
@@ -113,22 +159,24 @@ def main():
         default=None,
         help="Selection function to run (e.g., 'gc.all_cuts' or 'gc.coworker_cuts')"
     )
+    parser.add_argument(
+        "--cache-dir", type=str, default=None,
+        help="loaddf cache directory (default: $LOADDF_CACHE_DIR; unset -> no cache)"
+    )
+    parser.add_argument(
+        "--list-weights", action="store_true",
+        help="store weight vectors as Python lists (pre-wgt_arrays behaviour, for comparisons)"
+    )
 
     args = parser.parse_args()
+    args.cache_dir = args.cache_dir or loaddf.cache_dir_from_env()
 
     if args.config == "mc":
         is_mc = True
     else:
         is_mc = False
 
-    # Determine detector configuration context from string names
-    if "ICARUS" in args.input:
-        if "Run4" in args.input:
-            detector_context = "ICARUS Run4"
-        else:
-            detector_context = "ICARUS Run2"
-    else:
-        detector_context = "SBND"
+    detector_context = detector_from_path(args.input)
 
     print(f"=== Initializing Pipeline ===")
     print(f"Input File:    {args.input}")
@@ -143,38 +191,26 @@ def main():
     # Stub placeholder cuts if not importing global cut library modules directly
     # Assumes 'gc.all_cuts' equivalent logic is packaged or ignored for flat passes
 
+    stamp = _Stamp()
+    # A single input file: run in-process (njob=None). A Pool(1) would pickle the
+    # whole output DataFrame back to this process.
     df, _, _ = loaddf.loadl(
         [args.input],
-        njob=args.cores,
-        data_quality=args.dataquality,
-        beam_quality=args.beamquality,
-        offbeampot=args.offbeampot,
-        xsec_univ=False,
-        flux_univ=False,
-        sep_flux_univ=args.weights,  # Enable multisim loops only for MC configurations
-        sep_g4_univ=args.weights,  # Enable multisim loops only for MC configurations
-        xsec_spline=args.weights,
-        pot_spline=args.weights,
-        match_Enu=is_mc,
-        load_truth=is_mc,
-        load_evtrec=is_mc,
-        detvar_spline=args.weights,
-        spline_dir=args.dvsplines,
-        include_syst=args.weights,
-        reweight_aFF=args.weights,
-        preselection=args.selection,
-        detector=detector_context,
-        lightmem=True,
+        njob=args.cores if args.cores > 1 else None,
+        **load_kwargs(args, is_mc, detector_context),
     )
+    stamp("loaddf")
 
     print(f"args.input: {args.input}")
     # Step 2: Export to intermediate uproot template structure
     print("\n--- Step 2: Exporting to Staging Uproot Structure ---")
     export_dataframe_to_uproot(df, temp_stage1_root)
+    stamp("export (uproot)")
 
     # Step 3: Run C++ ROOT Macros to balance structures
     print("\n--- Step 3: Processing ROOT Branch Rebalancing Macro ---")
     run_makesbruce_macro(temp_stage1_root, args.output)
+    stamp("MakesBruce macro")
 
     os.remove(temp_stage1_root)
     print(f"\n[+] Pipeline execution completed successfully for: {args.output}\n")
