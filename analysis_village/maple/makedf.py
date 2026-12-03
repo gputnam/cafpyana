@@ -100,7 +100,7 @@ CLS_1MU1P, CLS_1MUNP, CLS_OTHER, CLS_COSMIC, CLS_INVALID = 0, 1, 2, 3, 4
 # All chi2 variation suffixes stored in the evt df (when do_calo_syst=True),
 # plus the CAFANA-compat chi2 stored under the same scheme.
 SCALE_SMEAR_VARIATIONS = ["lo", "hi", "2lo", "2hi", "smear5", "smear13", "sqsmear15"]
-CALO_VARIATIONS = ["cv", "alpha_p", "alpha_m", "beta_p", "beta_m", "R_p", "R_m", "R_p25", "dedxbias"]
+CALO_VARIATIONS = ["cv", "alpha_p", "alpha_m", "beta_p", "beta_m", "R_p", "R_m", "R_p25", "dedxbias", "spineQ", "spinedQ", "spineYZQ"]
 CHI2_VARIATIONS = SCALE_SMEAR_VARIATIONS + CALO_VARIATIONS + ["cafana"]
 
 # The four per-slice chi2 candidate columns, GUMP naming ("%s" is the
@@ -729,6 +729,26 @@ def _add_dedx_variations(trkhitdf, DETECTOR, ismc, do_calo_syst):
                 trkhitdf["dedx_R_p25"] = chi2pid.dedx(
                     trkhitdf, gain=DETECTOR, calibrate=DETECTOR, isMC=ismc,
                     new_calo_params=calo_var_params["R_p25"])
+        elif c_var == "spineQ":
+            # SPINE charge scale + smearing on the calibrated, pre-gain hit
+            # charge (both detectors; see chi2pid.SPINEQ_CHARGE_VARIATIONS)
+            trkhitdf["dedx_spineQ"] = chi2pid.dedx(
+                trkhitdf, gain=DETECTOR, calibrate=DETECTOR, isMC=ismc,
+                charge_var=chi2pid.SPINEQ_CHARGE_VARIATIONS[DETECTOR])
+        elif c_var == "spinedQ":
+            # as spineQ, but on the charge voxelized to 0.3 cm (dQ/dx * 0.3)
+            trkhitdf["dedx_spinedQ"] = chi2pid.dedx(
+                trkhitdf, gain=DETECTOR, calibrate=DETECTOR, isMC=ismc,
+                charge_var=chi2pid.SPINEDQ_CHARGE_VARIATIONS[DETECTOR])
+        elif c_var == "spineYZQ":
+            # spineYZQ is SBND-only (Y-Z charge-scale map on top of the YZ
+            # calibration); no-op = CV on ICARUS
+            if DETECTOR == "ICARUS":
+                trkhitdf["dedx_spineYZQ"] = trkhitdf["dedx_cv"]
+            else:
+                trkhitdf["dedx_spineYZQ"] = chi2pid.dedx(
+                    trkhitdf, gain=DETECTOR, calibrate=DETECTOR, isMC=ismc,
+                    charge_var=chi2pid.SPINEYZQ_CHARGE_VARIATIONS[DETECTOR])
         else:
             trkhitdf["dedx_%s" % c_var] = chi2pid.dedx(
                 trkhitdf, gain=DETECTOR, calibrate=DETECTOR, isMC=ismc,
@@ -962,6 +982,8 @@ def fetch_candidates(S, P, do_calo_syst, use_chi2=True, do_alt_chi2=False,
     found_proton = _reindex(is_prot_cand.groupby(level=[0, 1]).any(), S.index, False).astype(bool)
 
     recoE = np.where(has_mu & found_proton, E_mu + proton_ke_sum, -999.0)
+    # number of proton candidates summed into recoE (each carries one BE)
+    n_prot_calo = _reindex(is_prot_cand.groupby(level=[0, 1]).sum(), S.index, 0).astype(int)
 
     # ------------------------------------------------------------------
     # psum: the summed proton-candidate system -- vector-sum momentum,
@@ -1031,6 +1053,7 @@ def fetch_candidates(S, P, do_calo_syst, use_chi2=True, do_alt_chi2=False,
     p_E = np.sqrt(pro.p_proton**2 + PROTON_MASS**2)
 
     S["nu_E_calo"] = recoE
+    S["nu_E_calo_nprot"] = n_prot_calo
     S["mu_len"] = mu.len
     S["mu_dist_start"] = mu.dist_start
     S["mu_prim_pfp"] = mu.prim_pfp
@@ -1114,6 +1137,25 @@ def fetch_candidates(S, P, do_calo_syst, use_chi2=True, do_alt_chi2=False,
     else:
         subl = pd.Series(dtype=float)
     S["subl_proton_length"] = subl.reindex(S.index)
+
+    # worst-PID proton candidate: the non-muon candidate pfp with the max default
+    # (angle-blend) chi2p, i.e. the pfp that sets prot_chi2_of_prot_cand. NaN
+    # where that aggregate is NaN (any candidate with NaN chi2p, or none at all)
+    wcol = "chi2p_protblend_cafpyana"
+    wcols = ["len", "ke_proton", "dir_x", "dir_y", "dir_z"]
+    wdf = P[is_prot_cand & P[wcol].notna()]
+    if len(wdf):
+        w_ilocs = wdf[wcol].groupby(level=[0, 1]).idxmax()
+        worst = P.loc[pd.Index(w_ilocs.values), wcols].copy()
+        worst.index = w_ilocs.index
+    else:
+        worst = pd.DataFrame(columns=wcols, dtype=float)
+    worst = worst.reindex(S.index).where(S.prot_chi2_of_prot_cand.notna())
+    S["worstp_len"] = worst.len
+    S["worstp_ke"] = worst.ke_proton  # GeV, range-based (same as p_ke)
+    S["worstp_dir_x"] = worst.dir_x
+    S["worstp_dir_y"] = worst.dir_y
+    S["worstp_dir_z"] = worst.dir_z
 
     # longest other pfp: length of the longest pfp in the slice that is
     # neither the muon candidate nor the leading-length proton candidate
