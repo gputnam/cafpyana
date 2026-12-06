@@ -1,9 +1,9 @@
 #!/bin/bash
 
 # Define the absolute input storage directories
-gray_prefix='/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-25/'
+gray_prefix='/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-27/'
 gumple_prefix='../gumple/'
-output='/exp/sbnd/data/users/nrowe/sbn-rewgted-25-fresh/MAPLENP/'
+output='/exp/sbnd/data/users/nrowe/sbn-rewgted-27/MAPLENP/'
 MAX_JOBS=8
 
 # Navigate to the working directory context
@@ -41,9 +41,11 @@ done
 
 ### 4. ICARUS Run 2 OffBeam
 echo "--> Launching ICARUS Run 2 OffBeam Data..."
+
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -f ${splinedir} \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun2BNBOff_unblind.df \
@@ -55,9 +57,11 @@ done
 
 ### 5. ICARUS Run 4 OffBeam
 echo "--> Launching ICARUS Run 4 OffBeam Data..."
+
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun4BNBOff_ReCAF2026.df \
     -o ${output}ICARUS_SpringRun4BNBOff_unblind_sbruce.root &
@@ -139,9 +143,11 @@ done
 
 ### 6. SBND OffBeam
 echo "--> Launching SBND OffBeam Data..."
+
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
     -q \
+    --offbeampot \
     -s ${selection} \
     -i ${gray_prefix}SBND_SpringBNBOffData.df \
     -o ${output}SBND_SpringBNBOffData_sbruce.root &
@@ -158,9 +164,7 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -i ${gray_prefix}ICARUSRun2_Spring_Overlay_Dirt.df \
     -o ${output}ICARUSRun2_Spring_Overlay_Dirt_sbruce.root &
 
-while [ $(jobs -rp | wc -l) -ge 1 ]; do
-    sleep 10 # Check every 2 seconds
-done
+wait
 
 echo "--> Launching SBND OnBeam DevData..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
@@ -197,13 +201,11 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -i ${gray_prefix}ICARUS_SpringRun4BNB_unblind.df \
     -o ${output}ICARUS_SpringRun4BNB_unblind_sbruce.root &
 
-while [ $(jobs -rp | wc -l) -ge 1 ]; do
-    sleep 10 # Check every 2 seconds
-done
-
 echo "--> Launching SBND OnBeam Full..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
+    -q \
+    -b \
     -s ${selection} \
     -i ${gray_prefix}SBND_SpringBNBData_FullOnBeam.df \
     -o ${output}SBND_SpringBNBData_FullOnBeam_sbruce.root &
@@ -211,9 +213,20 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
 echo "--> Launching ICARUS Run 2 OnBeam Full..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -c data \
+    -q \
+    -b \
     -s ${selection} \
     -i ${gray_prefix}ICARUS_SpringRun2BNB_FullOnBeam.df \
     -o ${output}ICARUS_SpringRun2BNB_FullOnBeam_sbruce.root &
+
+echo "--> Launching ICARUS Run 4 OnBeam Full..."
+python3 ${gumple_prefix}/run_gumple_pipeline.py \
+    -c data \
+    -q \
+    -b \
+    -s ${selection} \
+    -i ${gray_prefix}ICARUS_SpringRun4BNB_ReCAF2026.df \
+    -o ${output}ICARUS_SpringRun4BNB_FullOnBeam_sbruce.root &
 
 echo "--> Launching SBND Ar25..."
 python3 ${gumple_prefix}/run_gumple_pipeline.py \
@@ -242,6 +255,8 @@ python3 ${gumple_prefix}/run_gumple_pipeline.py \
     -s ${selection} \
     -i ${gray_prefix}ICARUSRun4_GIBUU.df \
     -o ${output}ICARUSRun4_GIBUU_sbruce.root &
+
+wait
 
 ### This makes some copies of the sbruce files which have fake data weights attached
 $gumple_prefix/run_all.sh $output $output/FD/

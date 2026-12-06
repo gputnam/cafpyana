@@ -51,7 +51,55 @@ CRT = "crt_%i"
 FLASH = "flash_%i"
 EVTREC = "evtrec_%i"
 
-pot_syst = {'ms3': 0.982714, 'ms2': 0.9887274, 'ms1': 0.99474195, 'cv': 1.0, 'ps1': 1.005, 'ps2': 1.01, 'ps3': 1.015}
+# POT splines per data-taking period (SBN-doc-49735). FOM is one-sided.
+POT_SYST_KNOTS = ["ms3", "ms2", "ms1", "cv", "ps1", "ps2", "ps3"]
+POT_SPLINES = {
+    "ICARUSRun2": {
+        "Toroid": {'ms3': 0.9835, 'ms2': 0.989, 'ms1': 0.9945, 'cv': 1.0, 'ps1': 1.0055, 'ps2': 1.011, 'ps3': 1.0165},
+        "FOM":    {'ms3': 0.99786477, 'ms2': 0.99878665, 'ms1': 0.99979889, 'cv': 1.0, 'ps1': 1.0, 'ps2': 1.0, 'ps3': 1.0},
+    },
+    "SBNDRun1p1": {
+        "Toroid": {'ms3': 0.987, 'ms2': 0.9913, 'ms1': 0.9957, 'cv': 1.0, 'ps1': 1.0043, 'ps2': 1.0087, 'ps3': 1.013},
+        "FOM":    {'ms3': 0.99736575, 'ms2': 0.99848684, 'ms1': 0.9996987, 'cv': 1.0, 'ps1': 1.0, 'ps2': 1.0, 'ps3': 1.0},
+    },
+    "SBNDRun1p2": {
+        "Toroid": {'ms3': 0.9876, 'ms2': 0.9917, 'ms1': 0.9959, 'cv': 1.0, 'ps1': 1.0041, 'ps2': 1.0083, 'ps3': 1.0124},
+        "FOM":    {'ms3': 0.9954435, 'ms2': 0.9972774, 'ms1': 0.99879506, 'cv': 1.0, 'ps1': 1.0, 'ps2': 1.0, 'ps3': 1.0},
+    },
+    "ICARUSRun4": {
+        "Toroid": {'ms3': 0.9878, 'ms2': 0.9919, 'ms1': 0.9959, 'cv': 1.0, 'ps1': 1.0041, 'ps2': 1.0081, 'ps3': 1.0122},
+        "FOM":    {'ms3': 0.99605183, 'ms2': 0.99778203, 'ms1': 0.99939753, 'cv': 1.0, 'ps1': 1.0, 'ps2': 1.0, 'ps3': 1.0},
+    },
+}
+POT_PERIOD_DETECTOR = {
+    "ICARUSRun2": "ICARUS Run2",
+    "SBNDRun1p1": "SBND",
+    "SBNDRun1p2": "SBND",
+    "ICARUSRun4": "ICARUS Run4",
+}
+# Fraction of the detector's data POT in each period
+POT_PERIOD_FRACTION = {
+    "ICARUSRun2": 1.0,
+    "SBNDRun1p1": 8.330e19 / (8.330e19 + 1.529e20),
+    "SBNDRun1p2": 1.529e20 / (8.330e19 + 1.529e20),
+    "ICARUSRun4": 1.0,
+}
+
+def pot_spline_knots(period, dial, detector):
+    """Knots of one POT dial for `detector`; 1.0's for other detectors."""
+    if POT_PERIOD_DETECTOR[period] != detector:
+        return [1.0] * len(POT_SYST_KNOTS)
+    f = POT_PERIOD_FRACTION[period]
+    w = POT_SPLINES[period][dial]
+    return [1. + f * (w[k] / w["cv"] - 1.) for k in POT_SYST_KNOTS]
+
+def pot_syst_total(detector):
+    """Product of all POT dials for `detector`."""
+    tot = np.ones(len(POT_SYST_KNOTS))
+    for period in POT_SPLINES:
+        for dial in POT_SPLINES[period]:
+            tot *= pot_spline_knots(period, dial, detector)
+    return dict(zip(POT_SYST_KNOTS, tot.tolist()))
 
 xsec_syst = [
     # CCQE
@@ -206,6 +254,43 @@ G4_UNC_SCALE = float(os.environ.get("GUMPLE_G4_UNC_SCALE", 2.0))
 def _scale_g4(w):
     """Scale the universe weight(s) w (Series or DataFrame) by G4_UNC_SCALE about 1."""
     return (1 + G4_UNC_SCALE*(w - 1)).clip(lower=0)
+
+# Default number of random throws for the universes that aren't read from the
+# file (pot_univ, xsec_univ) when nuniv=None asks for "all available".
+DEFAULT_NTHROW = 250
+
+def _n_univ_available(w):
+    """Number of contiguous universes univ_0..univ_{n-1} stored for one systematic.
+
+    The weight-table columns are usually a MultiIndex padded with empty strings
+    (e.g. ("univ_0", "")), so match on the first level rather than the full label.
+    """
+    cols = w.columns
+    names = cols.get_level_values(0) if isinstance(cols, pd.MultiIndex) else cols
+    have = set(c for c in names if isinstance(c, str) and c.startswith("univ_"))
+    n = 0
+    while ("univ_%i" % n) in have:
+        n += 1
+    return n
+
+def _n_univ(wgt, systs, nuniv):
+    """Universes to use for the systematic(s) in systs.
+
+    nuniv=None -> every universe available; an int -> min(nuniv, available).
+    For several systematics that are multiplied universe-by-universe (flux_univ,
+    g4_univ) the count is the smallest available across them, so every product
+    has a factor from each systematic.
+    """
+    if isinstance(systs, str):
+        systs = [systs]
+    counts = {s: _n_univ_available(wgt[s]) for s in systs}
+    empty = [s for s, c in counts.items() if c == 0]
+    if empty:
+        raise ValueError("No univ_* columns found in the weight table for: %s" % ", ".join(map(str, empty)))
+    n = min(counts.values())
+    if nuniv is not None:
+        n = min(n, nuniv)
+    return n
 
 truthvars = {
   "baseline": ("baseline", ""),
@@ -506,7 +591,7 @@ detvar_rwt_files = [
   'ICARUSRun2_WMYZ.txt',
   'ICARUSRun4_WMYZ.txt',
   'SBND_DENT.txt',
-  ['SBND_0xSCE.txt', 'SBND_2xSCE.txt'],
+  #['SBND_0xSCE.txt', 'SBND_2xSCE.txt'],
   'ICARUSRun2_SCE.txt',
   'ICARUSRun4_SCE.txt',
   'SBND_SmeareddEdx.txt',
@@ -549,7 +634,7 @@ detvar_rwt_lbls = [
   'WireMod_ICARUSRun2_multisigma_WMYZ',
   'WireMod_ICARUSRun4_multisigma_WMYZ',
   'DENT_SBND_multisigma_DENT',
-  'SCE_SBND_multisigma_SCE',
+  #'SCE_SBND_multisigma_SCE',
   'SCE_ICARUSRun2_multisigma_SCE',
   'SCE_ICARUSRun4_multisigma_SCE',
   'SBND_PID_Smear',
@@ -622,11 +707,50 @@ def scale_pot(df, pot, desired_pot):
 # Bump to invalidate every existing cache entry (e.g. after changing what
 # load_one puts in the df). Part of the cache key, so old entries are simply
 # never looked up again rather than being served stale.
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
+
+def _file_sig(paths):
+    """Content hash of a list of files (missing files hash as 'missing')."""
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(os.path.basename(p).encode())
+        try:
+            with open(p, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+        except OSError:
+            h.update(b"missing")
+    return h.hexdigest()[:16]
+
+_CODE_SIG = None
+
+def _code_signature():
+    """Hash of the source files whose code shapes a cached load_one result: this
+    file, the cuts (preselection, FV), the data-quality module and the detvar
+    map lookup. Editing or pulling a new version of any of them busts the cache,
+    so a cut whose body changes without its name changing can't serve stale
+    entries. syst.py is left out on purpose: the variations run after the cache."""
+    global _CODE_SIG
+    if _CODE_SIG is None:
+        _CODE_SIG = _file_sig([os.path.abspath(__file__), gmpl.__file__, dq.__file__, rw.__file__])
+    return _CODE_SIG
+
+def _detvar_map_signature(spline_dir, detector):
+    """Content hash of this detector's detvar map files (rwt_map.py output), so a
+    cached load with detvar weights is rebuilt whenever the maps change.
+    Remade-but-identical maps keep the same hash."""
+    tag = detector.replace(" ", "")
+    files = []
+    for f in detvar_rwt_files:
+        for fi in ([f] if isinstance(f, (str, bytes)) else f):
+            if tag in fi:
+                files.append(os.path.join(spline_dir, fi))
+    return _file_sig(sorted(files))
+
 
 def _cache_key(fname, idf, **kwargs):
     """Build a deterministic hash from the input file path, split index, and all keyword args."""
-    key_dict = {"fname": os.path.abspath(fname), "idf": idf, "_cache_version": _CACHE_VERSION}
+    key_dict = {"fname": os.path.abspath(fname), "idf": idf, "_cache_version": _CACHE_VERSION,
+                "_code": _code_signature(), "_pandas": pd.__version__, "_numpy": np.__version__}
     # Include the input file's identity, not just its path, so regenerating a .df in
     # place busts the cache instead of silently serving the old df *and* the old POT.
     # NB: this also means re-syncing the .df directory (which rewrites mtimes) forces
@@ -644,19 +768,36 @@ def _cache_key(fname, idf, **kwargs):
     raw = json.dumps(key_dict, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
-# Sentinel for the default cache location: the directory the input .df lives in
-# (i.e. inside the sbn-rewgted-NN production directory itself). Caching is on by
-# default; pass cache_dir=None to turn it off, or an explicit path to cache
-# somewhere else.
+# Sentinel for caching alongside the input: the directory the input .df lives in
+# (i.e. inside the sbn-rewgted-NN production directory itself). load_one's
+# default is cache_dir=None (caching off); pass this sentinel or an explicit path
+# to turn it on. rwt_map.py and run_gumple_pipeline.py take it from --cache-dir.
 CACHE_WITH_INPUT = "__with_input__"
 
 def _write_cache(cache_file, df, match, pot):
-    """Write load_one output to an HDF5 cache file."""
+    """Write load_one output to a cache file (a pickle of df, match and pot).
+
+    Pickle rather than HDF5 so every dtype round-trips exactly: the lightmem
+    nullable Int8 and category columns can't be written in HDF5 "fixed" format,
+    which made the old HDF5 cache fail for lightmem loads. The pandas/numpy
+    versions are part of the cache key, so a pickle is never read by another
+    version. Written to a temporary name and renamed into place, so a concurrent
+    reader never sees a partial file and an interrupted write leaves nothing behind.
+    """
     os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-    df.to_hdf(cache_file, "df", mode="w")
-    match.to_hdf(cache_file, "match", mode="a")
-    with h5py.File(cache_file, "a") as cf:
-        cf.attrs["pot"] = pot
+    tmp = "%s.tmp.%d" % (cache_file, os.getpid())
+    try:
+        pd.to_pickle({"df": df, "match": match, "pot": float(pot)}, tmp)
+        os.replace(tmp, cache_file)
+    except Exception as err:
+        print("WARNING: could not write loaddf cache %s (%s); continuing without it" % (cache_file, err))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+def _read_cache(cache_file):
+    c = pd.read_pickle(cache_file)
+    return c["df"], c["match"], c["pot"]
 
 # Track-splitting planes for the split_tracks argument: region -> (dim, coord).
 # Same planes as TrackSplittingCorrection.py / the signal-box track-split
@@ -865,9 +1006,18 @@ def truth_dup_events(fname, mcname=MC):
     _TRUTH_DUP_MEMO[memo_key] = bad
     return bad
 
+def _restrict_wgt(wgt, df):
+    """Rows of wgt that some slice of df merges onto, via (__ntuple, entry, tmatch_idx).
+    The weight merge is a left join of df onto wgt, so the other rows would be built
+    and then thrown away. Unmatched slices (NaN tmatch_idx) match no row."""
+    tm = pd.to_numeric(df["tmatch_idx"], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
+    keys = pd.MultiIndex.from_arrays([df.index.get_level_values("__ntuple"),
+                                      df.index.get_level_values("entry"), tm])
+    return wgt[wgt.index.isin(keys)]
+
 def load_one(fname, idf,
     detector=None, # One of SBND, ICARUS, ICARUS Run4
-    include_syst=True, nuniv=100, spline=False, xsec_univ=False, xsec_spline=False,# systematic handling
+    include_syst=True, nuniv=None, spline=False, xsec_univ=False, xsec_spline=False,# systematic handling; nuniv: max universes per systematic (None -> all available)
     reweight_aFF=False, pot_univ=False, flux_univ=True, sep_flux_univ=False, g4_univ=True, sep_g4_univ=False,
     pot_spline=False, detvar_spline=False, spline_dir="rwt_outputs",
     load_truth=True, load_crt=False, load_evtrec=False, match_Enu=True, # load extra information
@@ -907,6 +1057,13 @@ def load_one(fname, idf,
         # preselection body changed without its qualname, so key on it explicitly
         if detector == "SBND":
             data_cut_key["sbnd_vtx_zgap"] = gmpl.SBND_VTX_ZGAP
+        # Arguments that change the weight columns but were missing from the key
+        # (harmless while only include_syst=False loads were cached).
+        if include_syst:
+            data_cut_key.update(sep_g4_univ=sep_g4_univ, pot_spline=pot_spline, detvar_spline=detvar_spline)
+            if detvar_spline:
+                data_cut_key["spline_dir"] = os.path.abspath(spline_dir)
+                data_cut_key["detvar_maps"] = _detvar_map_signature(spline_dir, detector)
         cache_hash = _cache_key(fname, idf, **data_cut_key, detector=detector, include_syst=include_syst,
             nuniv=nuniv, spline=spline, xsec_univ=xsec_univ, xsec_spline=xsec_spline, reweight_aFF=reweight_aFF, pot_univ=pot_univ,
             flux_univ=flux_univ, sep_flux_univ=sep_flux_univ, g4_univ=g4_univ,
@@ -915,19 +1072,18 @@ def load_one(fname, idf,
             drops=drops, lightmem=lightmem,
             flashname=flashname, hdrname=hdrname, evtname=evtname,
             wgtname=wgtname, mcname=mcname, crtname=crtname, evtrecname=evtrecname)
-        cache_file = os.path.join(cache_dir, cache_hash + ".h5")
+        cache_file = os.path.join(cache_dir, cache_hash + ".pkl")
         if os.path.exists(cache_file):
             try:
-                df = pd.read_hdf(cache_file, "df")
-                match = pd.read_hdf(cache_file, "match")
+                df, match, pot = _read_cache(cache_file)
             except Exception as err:
-                print(fname, cache_file)
-                raise err 
-            with h5py.File(cache_file, "r") as cf:
-                pot = float(cf.attrs["pot"])
-            if detector == "SBND":
-                pot *= _mc_pot_scale(detector, pd.read_hdf(fname, hdrname % idf).ismc.iloc[0] == 1)
-            return _apply_variations(df, shift_binding_E, split_tracks, shift_fraction, split_fraction), match, pot
+                print("WARNING: unreadable loaddf cache %s for %s idf=%i (%s); rebuilding it"
+                      % (cache_file, os.path.basename(fname), idf, err))
+            else:
+                print("[%s idf=%i] loaded from cache %s" % (os.path.basename(fname), idf, os.path.basename(cache_file)))
+                if detector == "SBND":
+                    pot *= _mc_pot_scale(detector, pd.read_hdf(fname, hdrname % idf).ismc.iloc[0] == 1)
+                return _apply_variations(df, shift_binding_E, split_tracks, shift_fraction, split_fraction), match, pot
 
     df =  pd.read_hdf(fname, evtname % idf)
     hdr = pd.read_hdf(fname, hdrname % idf)
@@ -1171,13 +1327,13 @@ def load_one(fname, idf,
 
     df["crthit"] = df.crthit.fillna(False).astype(bool) 
 
-    # LOAD WEIGHTS
+    # LOAD WEIGHTS (read once; reused by the aFF reweight and the systematics below)
     if include_syst:
         wgt = pd.read_hdf(fname, wgtname % idf) 
 
     # LOAD AXIAL FORM FACTOR REWEIGHT
     if reweight_aFF:
-        rewgt = pd.read_hdf(fname, wgtname % idf)[xsec_cv_rwgt]
+        rewgt = (wgt if include_syst else pd.read_hdf(fname, wgtname % idf))[xsec_cv_rwgt].copy()
         rewgt["cvwgt"] = 1.
         for w in xsec_cv_rwgt:
             cvcol = "cv" if "cv" in rewgt[w].columns else "morph"
@@ -1217,12 +1373,13 @@ def load_one(fname, idf,
 
         return _apply_variations(df, shift_binding_E, split_tracks, shift_fraction, split_fraction), match, pot
 
-    # LOAD WEIGHTS
-    wgt = pd.read_hdf(fname, wgtname % idf) 
+    # LOAD WEIGHTS: wgt was read above (include_syst is True to get here).
+    # Keep only the rows some selected slice merges onto.
+    wgt = _restrict_wgt(wgt, df)
     skim = {}
 
     if flux_univ:
-        num_to_process = min(100, nuniv)
+        num_to_process = _n_univ(wgt, flux_syst, nuniv)
         
         # Pre-cache the system lookups to avoid doing it inside the inner loops
         system_data = [wgt[s] for s in flux_syst]
@@ -1237,58 +1394,47 @@ def load_one(fname, idf,
         skim.update(new_columns_dict)
 
     if g4_univ:
-        for i in range(min(100, nuniv)):
+        for i in range(_n_univ(wgt, g4_syst, nuniv)):
             skim["g4_univ%i" % i] = np.prod([_scale_g4(wgt[s]["univ_%i" % i]) for s in g4_syst], axis=0)
 
+    pot_syst = pot_syst_total(detector)
     if pot_univ:
         rng = np.random.default_rng(seed=24601) # repeatable random numbers
-        rnd = np.clip(rng.normal(size=nuniv), -3, 3)
-        for i in range(nuniv):
-            wgt_vs = []
+        n_throw = DEFAULT_NTHROW if nuniv is None else nuniv
+        rnd = np.clip(rng.normal(size=n_throw), -3, 3)
+        w = pot_syst
+        if spline:
+            pot_spline_ = CubicSpline([-3, -2, -1, 0, 1, 2, 3], [w[k]/w["cv"] for k in POT_SYST_KNOTS])
+        for i in range(n_throw):
             r = rnd[i]
-        
-            if "ps1" in pot_syst:
-                if spline:
-                    w = pot_syst
-                    spline_ = CubicSpline([-3, -2, -1, 0, 1, 2, 3], 
-                            [w["ms3"]/w["cv"], w["ms2"]/w["cv"], w["ms1"]/w["cv"], pd.Series(1, w.index), w["ps1"]/w["cv"], w["ps2"]/w["cv"], w["ps3"]/w["cv"]])
-                    s = spline_(r)
-                else:
-                    s = 1 + (pot_syst["ps1"]/pot_syst["cv"] - 1)*r
-            else:
-                assert(False)
-
-            wgt_vs.append(s)
-            
-            skim["pot_univ%i" % i] = np.prod(wgt_vs, axis=0)
+            s = float(pot_spline_(r)) if spline else 1 + (w["ps1"]/w["cv"] - 1)*r
+            skim["pot_univ%i" % i] = s
     else:
-        if "ps1" in pot_syst:
-            skim["pot_univ"] = pot_syst["ps1"]/pot_syst["cv"]
-        else:
-            assert(False)
+        skim["pot_univ"] = pot_syst["ps1"]/pot_syst["cv"]
 
     multisim_cols = []
+    multisim_len = {}  # universes stored per multisim column (can differ between systematics)
     multisigma_cols = []
 
     if pot_spline:
-        for d in ["SBND", "ICARUS Run2", "ICARUS Run4"]:
-            col_str = f"multisigma_{d.replace(' ', '')}_POT"
-            multisigma_cols.append(col_str)
-            if detector == d:
-                skim[f"{col_str}"] = [list(pot_syst.values()) for _ in range(len(wgt))]
-            else:
-                skim[f"{col_str}"] = [[1.0]*7 for _ in range(len(wgt))]
+        for period in POT_SPLINES:
+            for dial in POT_SPLINES[period]:
+                col_str = f"multisigma_{period}_POT{dial}"
+                multisigma_cols.append(col_str)
+                knots = pot_spline_knots(period, dial, detector)
+                skim[col_str] = [list(knots) for _ in range(len(wgt))]
 
     if sep_flux_univ:
         for j, s in enumerate(flux_syst):
             w = wgt[s]
             col_str = s if 'multisim' in s else 'multisim_' + s
-            n_univs = min(100, nuniv)
+            n_univs = _n_univ(wgt, s, nuniv)
             univ_cols = [f"univ_{i}" for i in range(n_univs)]
             stacked_variants = w[univ_cols].to_numpy(dtype=np.float32).T
             np.nan_to_num(stacked_variants, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
             skim[col_str] = stacked_variants.T.tolist()
             multisim_cols.append(col_str)
+            multisim_len[col_str] = n_univs
 
             #if not 'multisim' in s:
             #    col_str = 'multisim_'+s
@@ -1309,18 +1455,21 @@ def load_one(fname, idf,
             else:
                 col_str = s
             multisim_cols.append(col_str)
-            w = _scale_g4(wgt[s][["univ_%i" % i for i in range(min(100, nuniv))]])
+            n_univs = _n_univ(wgt, s, nuniv)
+            multisim_len[col_str] = n_univs
+            w = _scale_g4(wgt[s][["univ_%i" % i for i in range(n_univs)]])
             if lightmem:
                 float64_cols = w.select_dtypes(include=["float64"]).columns
                 if len(float64_cols) > 0:
                             w.loc[:, float64_cols] = w.loc[:, float64_cols].astype("float32")
-            stacked_variants = np.vstack([np.nan_to_num(w["univ_%i" % i].to_numpy(), nan=1.0, posinf=1.0, neginf=1.0) for i in range(min(100, nuniv))])
+            stacked_variants = np.vstack([np.nan_to_num(w["univ_%i" % i].to_numpy(), nan=1.0, posinf=1.0, neginf=1.0) for i in range(n_univs)])
             skim[col_str] = stacked_variants.T.tolist()
 
     if xsec_univ:
         rng = np.random.default_rng(seed=24601) # repeatable random numbers
-        rnd = np.clip(rng.normal(size=(len(xsec_syst), nuniv)), -3, 3)
-        for i in range(nuniv):
+        n_throw = DEFAULT_NTHROW if nuniv is None else nuniv
+        rnd = np.clip(rng.normal(size=(len(xsec_syst), n_throw)), -3, 3)
+        for i in range(n_throw):
             wgt_vs = []
             for j, s in enumerate(xsec_syst):
                 r = rnd[j][i]
@@ -1381,13 +1530,14 @@ def load_one(fname, idf,
                 multisigma_cols.append(col_str)
             elif "multisim" in s:
                 w = wgt[s]
-                n_univs = min(100, nuniv)
+                n_univs = _n_univ(wgt, s, nuniv)
                 univ_cols = [f"univ_{i}" for i in range(n_univs)]
                 stacked_variants = w[univ_cols].to_numpy(dtype=np.float32).T
                 np.nan_to_num(stacked_variants, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
                 skim[s] = stacked_variants.T.tolist()
                 col_str = s if 'multisim' in s else 'multisim_' + s
                 multisim_cols.append(s)
+                multisim_len[s] = n_univs
 
     else:
         for i, s in enumerate(xsec_syst):
@@ -1456,7 +1606,7 @@ def load_one(fname, idf,
             nan_mask = mrg[col].isna()
             n_missing = nan_mask.sum()
             valid_rows = mrg.loc[~nan_mask, col]
-            col_len = 100#len(mrg[col].iloc[0]) 
+            col_len = multisim_len[col]
 
             # 2. Vectorized assignment: Create the block of lists all at once
             default_val = [1.0] * col_len
@@ -1530,7 +1680,7 @@ def load(fname, maxdf=None, **kwargs):
 def loadl(flist, progress=True, njob=None, **kwargs):
     if njob is not None:
         pool = Pool(njob)
-        m = pool.imap_unordered
+        m = pool.imap  # ordered: same row order as a serial load
     else:
         m = map
 

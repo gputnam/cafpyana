@@ -43,8 +43,13 @@ def export_dataframe_to_uproot(df, output_filename, tree_name="SelectedEvents"):
 
     # Write out the sanitized payload
     print(f"Writing staged columns to {output_filename} [{tree_name}]...")
+    # mktree + extend always writes a TTree. Plain `f[tree_name] = dict` does on
+    # older uproot, but uproot >= 5.7 writes an RNTuple there, which MakesBruce
+    # cannot read.
+    branch_types = {k: (np.dtype((v.dtype, v.shape[1:])) if isinstance(v, np.ndarray) else v.type.content)
+                    for k, v in uproot_payload.items()}
     with uproot.recreate(output_filename) as f:
-        f[tree_name] = uproot_payload
+        f.mktree(tree_name, branch_types).extend(uproot_payload)
 
     print("Stage 1 write complete.")
 

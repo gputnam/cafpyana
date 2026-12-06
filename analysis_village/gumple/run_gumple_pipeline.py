@@ -97,7 +97,13 @@ def main():
     parser.add_argument(
         "-b", "--beamquality", action="store_true", help="include beam quality cuts"
     )
-
+    parser.add_argument(
+        "--offbeampot", action="store_true", help="compute POT from off-beam gate counts"
+    )
+    parser.add_argument(
+        "--cache-dir", type=str, default=None,
+        help="loaddf cache directory (default: no cache)"
+    )
     parser.add_argument(
         "-j", "--cores", type=int, default=1, help="Number of cores for loadl"
     )
@@ -143,9 +149,10 @@ def main():
 
     df, _, _ = loaddf.loadl(
         [args.input],
-        njob=args.cores,
+        njob=args.cores if args.cores > 1 else None,  # one file: no Pool(1) pickling the result back
         data_quality=args.dataquality,
         beam_quality=args.beamquality,
+        offbeampot=args.offbeampot,
         xsec_univ=False,
         flux_univ=False,
         sep_flux_univ=args.weights,  # Enable multisim loops only for MC configurations
@@ -162,6 +169,7 @@ def main():
         preselection=args.selection,
         detector=detector_context,
         lightmem=True,
+        cache_dir=args.cache_dir,
     )
 
     print(f"args.input: {args.input}")

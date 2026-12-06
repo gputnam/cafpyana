@@ -22,6 +22,7 @@ dE/dx, trigger) need no matching and are compared to the full, unmatched CV.
 import argparse
 import glob
 import importlib
+import multiprocessing
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
@@ -86,9 +87,6 @@ CV_DERIVED_VARIATIONS = [
     ("TrigEffMin",    lambda df: syst.v_flashscale(df, -1)),
 ]
 
-# The EMB systematics are only used for SBND (see "skip_variations" in DETECTOR_CONFIG).
-EMB_VARIATIONS = [name for name, _ in CV_DERIVED_VARIATIONS if name.startswith("EMB")]
-
 # --- sbruce tree settings ---
 SBRUCE_SUBDIR = "sbruce_trees"   # created inside the output directory
 DEFAULT_WEIGHT_COL = "cvwgt"
@@ -104,7 +102,6 @@ def _icarus_config(run, goal_pot):
         "cv": f"ICARUSRun{run}_SpringMCOverlay_rewgt_*.df",
         "trksplt_regions": ["Z=0", "East Cathode", "West Cathode"],
         "ratio_scales": {},
-        "skip_variations": EMB_VARIATIONS,  # EMB systematics are SBND-only
         "match_sets": [
             {
                 "cv": None,  # None -> use the main CV above
@@ -410,6 +407,13 @@ def _resolve_files(df_dir, patterns):
     return files
 
 
+# Run options from the command line (--cache-dir, -j, --var-jobs); set in each
+# per-detector worker process by _set_options.
+OPTIONS = {"cache_dir": None, "jobs": 1, "var_jobs": 1}
+
+def _set_options(cache_dir, jobs, var_jobs):
+    OPTIONS.update(cache_dir=cache_dir, jobs=jobs or 1, var_jobs=var_jobs or 1)
+
 def load_sample(files, detector, light=True, **kwargs):
     slim_drops = [
     # Misc / matching
@@ -466,10 +470,14 @@ def load_sample(files, detector, light=True, **kwargs):
     # Selection flags / weights
     "gump_sel", "maple_sel", "common", "glob_scale",
 ]
-    """Load a sample with the standard preselection. Returns (df, match, pot)."""
-    common = dict(preselection=gmpl.slcfv_cut, include_syst=False, detector=detector)
+    """Load a sample with the standard preselection. Returns (df, match, pot).
+    Cached in OPTIONS["cache_dir"] if set; OPTIONS["jobs"] files are loaded in parallel."""
+    common = dict(preselection=gmpl.slcfv_cut, include_syst=False, detector=detector,
+                  cache_dir=OPTIONS["cache_dir"])
     if light:
-        return loaddf.loadl(files, lightmem=True, drops=slim_drops, **common, **kwargs)
+        njob = OPTIONS["jobs"]
+        njob = min(njob, len(files)) if njob > 1 else None
+        return loaddf.loadl(files, njob=njob, lightmem=True, drops=slim_drops, **common, **kwargs)
     if len(files) != 1:
         raise ValueError(f"Non-light loads take exactly one file, got {files}")
     return loaddf.load(files[0], **common, **kwargs)
@@ -524,15 +532,40 @@ class _Outputs:
         consumed one at a time so a generator can build each variation lazily.
         """
         bins = self.bins if bins is None else bins
+        cv_hist, cv_neff = self._compare_cv(cv_df, cv_tree_name, bins)
+        for name, var_df, scale in variations:
+            self._compare_one(name, var_df, scale, cv_hist, cv_neff, bins)
+            del var_df
 
+    def compare_parallel(self, cv_df, tasks, cv_tree_name, njobs, bins=None):
+        """Like compare, but each variation is built and processed in one of `njobs`
+        worker processes. tasks: list of (name, make), make() -> (POT-scaled df,
+        map scale). Workers are forked from this process, so they share cv_df and
+        the CV histograms without copying or pickling them; each writes its own
+        map and tree files and returns only its name."""
+        global _FORK_STATE
+        bins = self.bins if bins is None else bins
+        cv_hist, cv_neff = self._compare_cv(cv_df, cv_tree_name, bins)
+        _FORK_STATE = (self, tasks, cv_hist, cv_neff, bins)
+        try:
+            with ProcessPoolExecutor(max_workers=min(njobs, len(tasks)),
+                                     mp_context=multiprocessing.get_context("fork")) as pool:
+                futures = {pool.submit(_run_variation_task, i): name for i, (name, _) in enumerate(tasks)}
+                for f in as_completed(futures):
+                    f.result()  # re-raises a worker's exception here
+                    print(f"[{self.tag}] variation done: {futures[f]}", flush=True)
+        finally:
+            _FORK_STATE = None
+
+    def _compare_cv(self, cv_df, cv_tree_name, bins):
         cv_sel = cv_df.loc[self.selection(cv_df)]
         cv_hist = hist2d(cv_sel, bins) if self.write_maps else None
         cv_neff = neff_hist(cv_sel, bins) if self.write_maps else None
         if self.tree_writer is not None:
             self.tree_writer(cv_sel, self._name(cv_tree_name))
-        del cv_sel
+        return cv_hist, cv_neff
 
-        for name, var_df, scale in variations:
+    def _compare_one(self, name, var_df, scale, cv_hist, cv_neff, bins):
             var_sel = var_df.loc[self.selection(var_df)]
             if self.write_maps:
                 path = os.path.join(self.outdir, f"{self._name(name)}.txt")
@@ -550,7 +583,17 @@ class _Outputs:
                     plot_map(path, self.plotdir)
             if self.tree_writer is not None:
                 self.tree_writer(var_sel, self._name(name))
-            del var_df, var_sel
+
+
+# Set by _Outputs.compare_parallel just before forking its workers.
+_FORK_STATE = None
+
+def _run_variation_task(i):
+    out, tasks, cv_hist, cv_neff, bins = _FORK_STATE
+    name, make = tasks[i]
+    var_df, scale = make()
+    out._compare_one(name, var_df, scale, cv_hist, cv_neff, bins)
+    return name
 
 
 def _run_match_set(match_set, main_cv, detector, df_dir, goal_pot, out, max_workers=None):
@@ -632,6 +675,27 @@ def remake_detvar_maps(detector, df_dir, selection=gmpl.all_gump_cuts, binning="
     cv_df, _, cv_pot = main_cv
     del main_cv
     loaddf.scale_pot(cv_df, cv_pot, goal_pot)
+
+    var_jobs = OPTIONS["var_jobs"]
+    if var_jobs > 1:
+        # Same variations as unmatched_variations() below, each run in a worker.
+        def _bind():
+            df, _, pot = load_sample(cv_files, detector, shift_binding_E=True)
+            loaddf.scale_pot(df, pot, goal_pot)
+            return df, 1.0
+
+        def _trksplt(region):
+            df, _, pot = load_sample(cv_files, detector, split_tracks=region)
+            loaddf.scale_pot(df, pot, goal_pot)
+            return df, 1.0
+
+        skip = set(cfg.get("skip_variations", []))
+        tasks = [("BIND", _bind)]
+        tasks += [(f"{r}_TRKSPLT", (lambda r=r: _trksplt(r))) for r in cfg["trksplt_regions"]]
+        tasks += [(name, (lambda f=f, name=name: (f(cv_df), cfg["ratio_scales"].get(name, 1.0))))
+                  for name, f in CV_DERIVED_VARIATIONS if name not in skip]
+        out.compare_parallel(cv_df, tasks, UNMATCHED_CV_TREE_NAME, var_jobs)
+        return
 
     def unmatched_variations():
         def _load_bind():
@@ -733,8 +797,17 @@ if __name__ == "__main__":
     parser.add_argument("-w", "--weight-col", type=str, default=DEFAULT_WEIGHT_COL,
                         help="Event weight column saved in the sbruce trees")
     parser.add_argument("-j", "--jobs", type=int, default=None,
-                        help="Number of parallel worker threads (default: one per CPU)")
+                        help="Files loaded in parallel per detector (default 1). Three detectors "
+                             "run at once, so total processes ~ 3 x jobs.")
+    parser.add_argument("--var-jobs", type=int, default=None,
+                        help="CV-derived/BIND/TRKSPLT variations processed in parallel per detector "
+                             "(default 1 = serial). Each worker can hold one variation's dataframe.")
+    parser.add_argument("--cache-dir", type=str, default=None,
+                        help="loaddf cache directory (default: no cache)")
     args = parser.parse_args()
+    options = (os.path.abspath(args.cache_dir) if args.cache_dir else None, args.jobs, args.var_jobs)
+    print(f"loaddf cache: {options[0] or 'off'}, parallel file loads per detector: {args.jobs or 1}, "
+          f"parallel variations per detector: {args.var_jobs or 1}")
 
     if not args.maps and not args.sbruce_trees:
         parser.error("--no-maps without --sbruce-trees would produce no output")
@@ -744,7 +817,8 @@ if __name__ == "__main__":
     tree_writer = (SbruceTreeWriter(args.treeoutdir, args.tree_vars, args.weight_col)
                    if args.sbruce_trees else None)
 
-    with ProcessPoolExecutor(max_workers=len(args.detectors)) as pool:
+    with ProcessPoolExecutor(max_workers=len(args.detectors), initializer=_set_options,
+                             initargs=options) as pool:
         futures = [pool.submit(remake_detvar_maps, det, args.dfdir, selection=args.selection,
                                outdir=args.outdir, treeoutdir=args.treeoutdir,
                                binning=args.binning, plotdir=args.plotdir if args.plot else None,
