@@ -31,9 +31,9 @@ SBND_CUTS = {
     "musel_muscore_th": 38,
     "musel_pscore_th": 82,
     "musel_len_th_min": 40,
-    "musel_len_th_max": 400,
     "psel_muscore_th": 0,
     "psel_pscore_th": 141,
+    "z_ext": 250,
 }
 
 ICARUS_CUTS = {
@@ -48,9 +48,9 @@ ICARUS_CUTS = {
     "musel_muscore_th": np.inf,
     "musel_pscore_th": 74,
     "musel_len_th_min": 40,
-    "musel_len_th_max": 400,
     "psel_muscore_th": 0,
     "psel_pscore_th": 92,
+    "z_ext": 250,
 }
 
 def maple_v_calovariation(df, variation):
@@ -393,12 +393,12 @@ def get_base_muon_mask(df, level="slc"):
             & df[pref+"len"].notna()
             & score_mask
             & (df[pref+"dist_start"] <= 10.0)
-            & df[pref+"len"].between(_det_cut_th(df.detector, "musel_len_th_min"), _det_cut_th(df.detector, "musel_len_th_max"))
             & df[pref+"prim_pfp"]
             & df[pref+"contained10"]
             & (df[pref+"end_x"] * df["slc_vtx_x"] > 0)
         )
     return base_mask
+
 
 def get_muon_mask(df, variation=None):
     """Generates a boolean mask filtering candidate muon tracks.
@@ -423,7 +423,9 @@ def get_muon_mask(df, variation=None):
     chi2_mask = (df[chi2_muon_col] < _det_cut_th(df.detector, "musel_muscore_th")) & \
                 (df[chi2_prot_col] > _det_cut_th(df.detector, "musel_pscore_th"))
 
-    return base_mask & chi2_mask
+    zext_mask = (df["mu_end_z"] - df["mu_start_z"]).abs() < _det_cut_th(df.detector, "z_ext")
+
+    return base_mask & chi2_mask & zext_mask
 
 def get_proton_mask(df, variation=None):
     """Generates a boolean mask filtering candidate proton tracks on chi2 score."""
@@ -434,7 +436,9 @@ def get_proton_mask(df, variation=None):
     # Dynamic column name targeting only prot_chi2
     chi2_prot_col = f"prot_chi2{v}_of_prot_cand"
 
-    return df[chi2_prot_col] < _det_cut_th(df.detector, "psel_pscore_th")
+    zext_mask = (df["p_end_z"] - df["p_start_z"]).abs() < _det_cut_th(df.detector, "z_ext")
+
+    return (df[chi2_prot_col] < _det_cut_th(df.detector, "psel_pscore_th"))# & zext_mask
 
 def pid_cut(df, variation=None):
     cut_muon = get_muon_mask(df, variation=variation)

@@ -477,6 +477,7 @@ def main(files, labels, linestyles, colors, output, proposal_path, sigma_bool, i
       ncol = min(len(legend_handles), 3)
 
   plt.legend(handles=legend_handles, fontsize=16, loc='upper center', bbox_to_anchor=(0.5, -0.12), ncol=ncol, framealpha=0)
+  plt.text(0.011, 50.0, fr"$\Delta \chi^2 = $ {str(level)}", fontsize=16)
   legend = ax.get_legend()
   legend_height = legend.get_window_extent().height / fig.dpi
   fig_height = 7 + legend_height

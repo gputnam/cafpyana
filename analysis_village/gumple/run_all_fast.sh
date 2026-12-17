@@ -1,16 +1,24 @@
 #!/bin/bash
 # Shared driver for the maplemp/maplenp/gump pipelines. Sourced by the
 # run_all_<name>_fast.sh wrappers, which cd to their own directory (the spline
-# directory is relative to it) and set output, selection and binning.
+# directory is relative to it) and set gray_prefix, output, selection and binning.
+# gray_prefix (the directory holding the input .df files) has no default: the
+# wrappers take it as their first argument or from $GRAY_PREFIX, e.g.
+#   ./run_all_gump_fast.sh /exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-28/
 #  * one job queue (xargs -P); jobs that don't need the detvar maps start at once,
 #    the spline MC jobs are queued when rwt_map.py finishes; largest inputs first
 #  * per-job logs and /usr/bin/time -v (wall time, max RSS) in ${output}logs/
 # Tunables: JOBS=12 MAP_JOBS=4 VAR_JOBS=4 FD_JOBS=8 SKIP_MAPS=1 (reuse existing maps)
 
-gray_prefix='/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-27/'
+if [ -z "$gray_prefix" ]; then
+    echo "error: no gray_prefix given; usage: $(basename "$0") <gray_prefix>  (or set GRAY_PREFIX)" >&2
+    exit 1
+fi
+gray_prefix="${gray_prefix%/}/"  # inputs are built as ${gray_prefix}<name>.df
+[ -d "$gray_prefix" ] || { echo "error: gray_prefix $gray_prefix is not a directory" >&2; exit 1; }
 gumple_prefix='../gumple/'
 splinedir="${selection#*.}"
-JOBS=${JOBS:-12}; MAP_JOBS=${MAP_JOBS:-4}; VAR_JOBS=${VAR_JOBS:-4}; SKIP_MAPS=${SKIP_MAPS:-0}
+JOBS=${JOBS:-4}; MAP_JOBS=${MAP_JOBS:-3}; VAR_JOBS=${VAR_JOBS:-3}; SKIP_MAPS=${SKIP_MAPS:-0}
 # loaddf cache on local disk (reading it from /exp made the map step several times
 # slower). /scratch is per machine; delete the directory to force a rebuild.
 CACHE_DIR=/scratch/nrowe/loaddf_cache/
@@ -76,6 +84,8 @@ make_maps() {
 }
 
 echo "=== $(date) starting, JOBS=$JOBS ==="
+echo "    input:  $gray_prefix"
+echo "    output: $output"
 # xargs reads lazily: the no-spline jobs start while rwt_map runs, the spline
 # jobs are only printed (and started) once the maps exist.
 {

@@ -20,7 +20,7 @@ cv_only() {
 
 cv_and_surface() {
     $PROFIT -x $1 -t $2 --log $2.log plot
-    $PROFIT -x $1 -t $2 -o surf -n $NTHREAD --log $2_surf.log surface
+    $PROFIT -x $1 -t $2 -o surf -n $NTHREAD --log $2_surf.log surface --xvar sinsq2thmm --yvar dmsq --xlo 2e-2 --xhi 1 --ylo 1e-1 --yhi 1e2 --surface-amr --amr-initial 10 --amr-levels 3 --amr-levels-chi2 4.61
 }
 
 cv_and_surface $OUT/GUMP/Gump$LABEL.xml       Gump$LABEL    > Gump${LABEL}_stdout.log    2>&1 &
@@ -41,5 +41,5 @@ wait
 
 
 PYTHONPATH=$PY_PATH $PY $HERE/../plotter.py \
-    -f Gumple${LABEL}_surf_surface.txt Gump${LABEL}_surf_surface.txt MapleNP${LABEL}_surf_surface.txt \
+    -f Gumple${LABEL}_surf_surface_amr.txt Gump${LABEL}_surf_surface_amr.txt MapleNP${LABEL}_surf_surface_amr.txt \
     -l Gumple Gump MapleNP -i -o surface_comparison_$LABEL.pdf

@@ -138,7 +138,89 @@ def plotProposal(file_path, c='black'):
         print(f"An unexpected error occurred: {e}")
 
 
-def plotFile(FileStr, linestyleStr, labelStr, colorStr, level):
+def is_amr_file(FileStr):
+  """True if the file is a PROfit AMR sparse evaluation map."""
+  with open(FileStr) as f:
+      for line in f:
+          if line.strip() == '':
+              continue
+          return line.startswith('#') and 'AMR' in line
+  return False
+
+def read_amr_file(FileStr):
+  """
+  Read a PROfit AMR sparse evaluation map. Format:
+      # AMR sparse evaluation map
+      # x_phys y_phys delta_chi2 chi2_abs
+      # total_fits=973 min_chi2=0.000116736
+      x y dchi2 chi2
+      ...
+  x_phys / y_phys are in the same (log10-transformed) axis space as the
+  regular surface output, so they are exponentiated by the caller.
+  Returns (log_x, log_y, delta_chi2, meta_dict).
+  """
+  meta = {}
+  with open(FileStr) as f:
+      for line in f:
+          if not line.startswith('#'):
+              break
+          for tok in line[1:].split():
+              if '=' in tok:
+                  k, v = tok.split('=', 1)
+                  try:
+                      meta[k] = float(v)
+                  except ValueError:
+                      meta[k] = v
+  vals = np.genfromtxt(FileStr, comments='#')
+  vals = np.atleast_2d(vals)
+  vals = vals[np.all(np.isfinite(vals[:, :3]), axis=1)]
+  if vals.shape[0] < 3:
+      raise ValueError(f"AMR file '{FileStr}' has fewer than 3 valid points.")
+  return vals[:, 0], vals[:, 1], vals[:, 2], meta
+
+def plotAMRFile(FileStr, linestyleStr, colorStr, level, show_points=False, grid_n=None):
+  """
+  Contour an AMR sparse map. The points are the corners of a refined quadtree,
+  so they are not a full rectangular grid. They are Delaunay-triangulated in
+  log space and linearly interpolated onto a fine regular log-space grid, which
+  is then contoured exactly like the regular-grid case.
+  """
+  from scipy.interpolate import griddata
+
+  lx, ly, dchi2, meta = read_amr_file(FileStr)
+  print(f"{FileStr}: AMR map, {len(dchi2)} points"
+        + (f", total_fits={int(meta['total_fits'])}" if 'total_fits' in meta else "")
+        + (f", min_chi2={meta['min_chi2']:g}" if 'min_chi2' in meta else ""))
+
+  # Resolution of the dense grid: at least as fine as the finest AMR lattice.
+  if grid_n is None:
+      grid_n = int(np.clip(max(len(np.unique(lx)), len(np.unique(ly))), 200, 1000))
+
+  lxi = np.linspace(lx.min(), lx.max(), grid_n)
+  lyi = np.linspace(ly.min(), ly.max(), grid_n)
+  lxg, lyg = np.meshgrid(lxi, lyi)
+  zi = griddata((lx, ly), dchi2, (lxg, lyg), method='linear')
+  # Edge points that fall just outside the hull due to float rounding
+  if np.isnan(zi).any():
+      zi_nn = griddata((lx, ly), dchi2, (lxg, lyg), method='nearest')
+      zi = np.where(np.isnan(zi), zi_nn, zi)
+
+  xi = np.power(10, lxi)
+  yi = np.power(10, lyi)
+
+  plt.ylim(max(min(yi), 0.1), min(max(yi), 100))
+  plt.xlim(max(min(xi), 0.01), min(max(xi), 1))
+
+  plt.contour(xi, yi, zi, [level], linestyles=linestyleStr, colors=[colorStr], linewidths=3)
+
+  if show_points:
+      plt.scatter(np.power(10, lx), np.power(10, ly), s=2, color=colorStr, alpha=0.4, zorder=1, linewidths=0)
+
+def plotFile(FileStr, linestyleStr, labelStr, colorStr, level, show_points=False):
+  if is_amr_file(FileStr):
+      plotAMRFile(FileStr, linestyleStr, colorStr, level, show_points=show_points)
+      return
+
   with open(FileStr) as f:
       skip = 0
       adding_params = False
@@ -185,9 +267,9 @@ def plotFile(FileStr, linestyleStr, labelStr, colorStr, level):
   #plt.contourf(xi, yi, zi, levels=[nlevels[0], np.inf], colors=[colorStr], alpha=0.3)
   plt.contour(xi, yi, zi, nlevels, linestyles=linestyleStr, colors = [colorStr], linewidths=3)
 
-DEFAULT_BASE_DIR = "/exp/sbnd/app/users/nrowe/cafpyana/analysis_village/gumple/external/"
+DEFAULT_BASE_DIR = "/exp/sbnd/app/users/nrowe/cafpyana/analysis_village/gumple/external"
 
-def main(files, labels, linestyles, colors, output, proposal_path, sigma_bool, icarus_dir, excluded, title, level, points):
+def main(files, labels, linestyles, colors, output, proposal_path, sigma_bool, icarus_dir, excluded, title, level, points, show_amr_points=False):
   if labels:
     labels = [label.encode('utf-8').decode('unicode_escape') for label in labels]
   fig=plt.figure(figsize=(8,7), dpi=150)#plt.figure(figsize=(8,7), dpi=150, layout='constrained')
@@ -217,7 +299,7 @@ def main(files, labels, linestyles, colors, output, proposal_path, sigma_bool, i
   patches = []
   i = 0
   for f in files:
-      plotFile(f, def_linestyles[i], "Stat", def_colors[i], level)
+      plotFile(f, def_linestyles[i], "Stat", def_colors[i], level, show_points=show_amr_points)
       patch = mpatches.Patch(color=def_colors[i], label=labels[i], fill=False, linewidth=3, ls=def_linestyles[i])
       patches.append(patch)
       i += 1
@@ -395,6 +477,7 @@ def main(files, labels, linestyles, colors, output, proposal_path, sigma_bool, i
       ncol = min(len(legend_handles), 3)
 
   plt.legend(handles=legend_handles, fontsize=16, loc='upper center', bbox_to_anchor=(0.5, -0.12), ncol=ncol, framealpha=0)
+  plt.text(0.011, 50.0, fr"$\Delta \chi^2 = $ {str(level)}", fontsize=16)
   legend = ax.get_legend()
   legend_height = legend.get_window_extent().height / fig.dpi
   fig_height = 7 + legend_height
@@ -408,7 +491,8 @@ if __name__ == "__main__":
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument('-f', '--file', nargs='+', type=str,
-                        help='Input PROfit surface file(s).')
+                        help='Input PROfit surface file(s). Regular-grid and AMR sparse\n'
+                             'maps are detected automatically and can be mixed.')
     parser.add_argument('-l', '--label', nargs='+', type=str,
                         help='Legend labels, one per --file.')
     parser.add_argument('-ls', '--linestyle', nargs='+', type=str,
@@ -442,6 +526,10 @@ if __name__ == "__main__":
                         help='Plot a point at (X, Y) with the given label and color.\n'
                              'Repeatable: --point 0.16 3.5 "Best fit" red --point 0.116 2.07 "Lo dm2" blue')
 
+    parser.add_argument('--show-amr-points', action='store_true',
+                        help='Scatter the AMR evaluation points under each AMR contour\n'
+                             '(useful for checking refinement around the contour).')
+
     if len(sys.argv) == 1:
         parser.print_help(sys.stderr)
         sys.exit(1)
@@ -454,11 +542,12 @@ if __name__ == "__main__":
     elif args.sigma:
         level = 23.40
     else:
-        level = 1.64
+        level = 4.61
 
     # Parse x/y strings to floats for each point, preserve label and color as-is
     points = [(float(x), float(y), label, color)
               for x, y, label, color in args.point] if args.point else []
 
     main(args.file, args.label, args.linestyle, args.color, args.output,
-         args.proposal, args.sigma, args.icarus, args.excluded, args.title, level, points)
+         args.proposal, args.sigma, args.icarus, args.excluded, args.title, level, points,
+         show_amr_points=args.show_amr_points)

@@ -126,7 +126,7 @@ def _icarus_config(run, goal_pot):
 #                     All match sets use the --binning choice.
 DETECTOR_CONFIG = {
     "SBND": {
-        "goal_pot": 1e20,
+        "goal_pot": 2.5e20,
         "cv": "SBNDMCCV_*.df",
         "trksplt_regions": [],
         # SBND dE/dx smearing systematic: 13% -> 2x13%. Applied to the map only;
@@ -153,7 +153,7 @@ DETECTOR_CONFIG = {
         ],
     },
     "ICARUS Run2": _icarus_config(2, 2e20),
-    "ICARUS Run4": _icarus_config(4, 3e20),
+    "ICARUS Run4": _icarus_config(4, 3.5e20),
 }
 
 

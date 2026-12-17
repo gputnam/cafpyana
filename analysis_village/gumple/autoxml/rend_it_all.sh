@@ -5,10 +5,10 @@
 ### Date label used in the ANL path, output names and plot tags
 LABEL=${LABEL:-$(date +%b%-d)}
 
-HDF=/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-27/
-EXP=/exp/sbnd/data/users/nrowe/sbn-rewgted-27
-ANL=/flare/neutrinoGPU/SBN_PROfit/sBruce/$LABEL/sbn-rewgted-27
-OUT=/exp/sbnd/data/users/nrowe/sbn-rewgted-27
+HDF=/exp/sbnd/data/users/gputnam/GUMPLE/sbn-rewgted-30/
+EXP=/exp/sbnd/data/users/nrowe/sbn-rewgted-30-4-maria
+ANL=/flare/neutrinoGPU/SBN_PROfit/sBruce/$LABEL/sbn-rewgted-30-4-maria
+OUT=/exp/sbnd/data/users/nrowe/sbn-rewgted-30-4-maria
 
 ### Rendered XMLs, one per -t template below and in the same order. Also the files
 ### sent to Aurora at the end.
